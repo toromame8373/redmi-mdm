@@ -34,7 +34,8 @@ POLICY_DEFAULTS = {
 }
 BOOL_KEYS = [k for k, v in POLICY_DEFAULTS.items() if isinstance(v, bool)]
 COMMANDS = ("lock", "locate", "reboot", "wipe", "ring", "message", "totp_reset",
-            "update_check", "install_package", "uninstall_package")
+            "update_check", "install_package", "uninstall_package",
+            "full_unlock", "full_unlock_end")
 
 def load_config():
     with open(CONFIG_PATH) as f:
@@ -271,6 +272,18 @@ details summary{cursor:pointer;font-size:14px;color:var(--muted);padding:6px 0}
   <button class="sub wide" onclick="askCmd('totp_reset')">🔑 設定画面のTOTPロックをリセット</button>
   <p class="small">認証アプリを失くしたとき用。次に端末で貸出管理アプリを開くと
   TOTPの再登録画面になります（それまでは設定画面に入れません）。</p>
+  <label class="flabel">制限の一時解除（緊急用。ネットワーク不具合等で端末が使えないとき）</label>
+  <div class="btns">
+    <button class="sub" onclick="askFullUnlock(30)">🆓 30分解除</button>
+    <button class="sub" onclick="askFullUnlock(60)">🆓 1時間解除</button>
+    <button class="sub" onclick="askFullUnlock(180)">🆓 3時間解除</button>
+    <button class="sub" onclick="askCmd('full_unlock_end')">🔒 今すぐ制限を戻す</button>
+  </div>
+  <p class="small">選んだ時間だけ全ての制限（アプリブロック・各種禁止・常時VPN・
+  設定アプリ保護）を外します。デバイスオーナーと管理アプリの削除禁止は維持され、
+  時間が過ぎると端末側で自動的に制限へ戻ります。端末側でも、貸出管理アプリの
+  管理者画面（TOTP解除後）から同じ操作ができます（ネットワーク不通時用）。
+  現在の解除状態は端末状態・接続診断に表示されます。</p>
   <button class="danger" onclick="askCmd('wipe')">⚠️ 初期化（ワイプ）</button>
 </div>
 
@@ -466,6 +479,14 @@ function renderDiag(s){
       level==='ng'?'対処: 有料アプリ・地域制限・端末非対応・通信失敗などが考えられます。パッケージ名と端末のインターネット接続を確認してください。':
       level==='warn'?'実行中または結果待ちです。数分待って再読み込みしてください。':''));
   }
+  if(rep.full_unlock_until){
+    const active=rep.full_unlock_active&&rep.full_unlock_until>Date.now();
+    const at=rep.full_unlock_started_at?new Date(rep.full_unlock_started_at).toLocaleString():'';
+    const src=rep.full_unlock_source==='server'?'管理画面から':rep.full_unlock_source==='device'?'端末側（TOTP解除後）から':'';
+    rows.push(diagRow(active?'warn':'ok','制限の一時完全解除（緊急用）',
+      active?'現在解除中（'+new Date(rep.full_unlock_until).toLocaleString()+'まで）':'期限切れ・制限中',
+      (at?'開始 '+at+' ':'')+src+(active?'。期限が切れると自動で制限に戻ります。「今すぐ制限を戻す」でも復帰できます。':'')));
+  }
   if(rep.temp_unlock_pkg){
     const at=rep.temp_unlock_at?new Date(rep.temp_unlock_at).toLocaleString():'';
     const active=rep.temp_unlock_until&&rep.temp_unlock_until>Date.now();
@@ -536,6 +557,10 @@ async function refresh(){
       esc(rep.install_result_pkg)+'：'+esc(rep.install_result)+
       (rep.install_result_version?' '+esc(rep.install_result_version):'')+
       (rep.install_result_at?'（'+new Date(rep.install_result_at).toLocaleString()+'）':''):'未実行'],
+    ['制限の一時完全解除',rep.full_unlock_until?
+      ((rep.full_unlock_active&&rep.full_unlock_until>Date.now())?
+        '<span class="pill ng">解除中（'+new Date(rep.full_unlock_until).toLocaleString()+'まで）</span>':
+        '制限中（直近の解除は期限切れ）'):'なし'],
     ['ブロック一時解除',rep.temp_unlock_pkg?
       esc(rep.temp_unlock_pkg)+(rep.temp_unlock_at?
         '（'+new Date(rep.temp_unlock_at).toLocaleString()+'）':'')+
@@ -629,10 +654,19 @@ const CMD_INFO={
     desc:'端末に今すぐアップデート確認を実行させます。\n新しい版があれば自動でダウンロード・インストールされます。\n結果は接続診断に表示されます。',okLabel:'確認させる'},
   totp_reset:{icon:'🔑',title:'TOTPロックをリセット',level:'warnlvl',
     desc:'端末の設定画面TOTPロックを解除し、再登録状態に戻します。\n次に端末で貸出管理アプリを開くまで設定画面には入れません。',okLabel:'リセットする'},
+  full_unlock_end:{icon:'🔒',title:'今すぐ制限を戻す',level:'warnlvl',
+    desc:'一時完全制限解除を終了し、元の管理ポリシーをすぐに再適用させます。\n端末の次回ポーリング（最大約60秒）で実行されます。',okLabel:'制限を戻す'},
   wipe:{icon:'⚠️',title:'初期化（ワイプ）',level:'danger',
     desc:'端末を工場出荷状態に初期化します。\n端末内のデータはすべて消え、元に戻せません。\n完全管理の再セットアップも必要になります。',
     okLabel:'初期化する',input:'WIPE'},
 };
+async function askFullUnlock(min){
+  const label=min>=60?(min/60)+'時間':min+'分';
+  if(await showConfirm({icon:'🆓',title:'制限を'+label+'一時解除',level:'warnlvl',
+    desc:'選んだ時間だけ全ての制限（アプリブロック・各種禁止・常時VPN・設定アプリ保護）を外します。\nデバイスオーナーと管理アプリの削除禁止は維持され、時間が過ぎると自動で制限に戻ります。\n端末の次回ポーリング（最大約60秒）で実行されます。',
+    okLabel:label+'解除する'}))
+    cmd('full_unlock',String(min));
+}
 async function askCmd(c){
   const info=CMD_INFO[c];if(!info)return;
   if(await showConfirm(info))cmd(c);
