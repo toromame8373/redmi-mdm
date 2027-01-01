@@ -52,6 +52,16 @@ Redmi 12 5Gを友達に貸すための自作デバイス管理。**友達の同�
   設定アプリはsuspendでは止めないため、ブロック画面サービス停止中は開けて
   しまう（サービス復帰で再び保護）。手動でブロック対象に入れても、
   保護OFF／TOTP未登録なら弾かれない
+- アプリ強制インストール／アンインストール（v0.5.0以降）: 管理画面で
+  パッケージ名を指定すると、端末がAurora Store方式（匿名トークン配布
+  `auroraoss.com/api/auth` ＋ Google Play FDFE API）でAPK（分割APK含む）を
+  取得し、PackageInstallerで確認なしにインストールする。アンインストールも
+  パッケージ名指定で可能（管理アプリ自身は拒否）。結果（成功／失敗理由／
+  バージョン）はサーバーへ報告され、管理画面の端末状態と接続診断に表示される。
+  **注意**: Google公式APIではなく非公式の仕組みのため、仕様変更で壊れる
+  可能性がある。取得できるのは無料アプリのみ（有料・地域制限・端末非対応の
+  アプリは失敗理由が表示される）。外部ライブラリは使わず、protobufは
+  必要最小限を自前実装（`Aurora.kt`）
 - 自動アップデート（v0.2.0 / versionCode 2以降）: 起動時と6時間ごとに
   GitHubリポジトリ直下の `version.json` を確認し、新しいversionCodeがあれば
   APKをダウンロード、SHA256照合のうえPackageInstallerで無言インストール
@@ -64,7 +74,7 @@ Redmi 12 5Gを友達に貸すための自作デバイス管理。**友達の同�
 
 ## 構成
 
-- `app/` Androidアプリ（Kotlin、`Main.kt`＋`Totp.kt`、デバイスオーナー動作）
+- `app/` Androidアプリ（Kotlin、`Main.kt`＋`Totp.kt`＋`Aurora.kt`、デバイスオーナー動作）
 - `server/server.py` 管理サーバー（Python標準ライブラリのみ、状態は `state.json`）
 - `redmi-mdm.apk` ビルド済みAPK（デバッグ鍵署名、693KB）
 - `build-apk.sh` Gradleなし手動ビルド（`tools/` のbuild-tools 34／platform 34／kotlinc使用）
