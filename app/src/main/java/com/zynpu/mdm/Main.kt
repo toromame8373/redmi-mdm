@@ -346,12 +346,24 @@ fun ensureAccessibilityEnabled(c: Context) {
     }
 }
 
-// ブロック対象にされても絶対に弾かないパッケージ（自アプリ・設定・電話・
+const val SETTINGS_PKG = "com.android.settings"
+
+// Android設定アプリのTOTP保護が今有効か。
+// ポリシーONかつTOTP登録済みのときだけ有効（未登録なら締め出し防止で無効）。
+fun settingsTotpProtected(c: Context): Boolean =
+    Prefs.get(c).getBoolean("settings_totp_protected", false) &&
+        TotpGate.isEnabled(c)
+
+// ブロック対象にされても絶対に弾かないパッケージ（自アプリ・電話・
 // システムUI・ランチャー等）。誤って入れられても端末が使えなくならないため。
+// Android設定アプリだけは例外で、ポリシー「設定アプリをTOTPで保護」がONで
+// TOTP登録済みのときだけブロック画面＋一時解除の対象になる。
+// 手動でブロック対象に入れられても、保護OFF／TOTP未登録なら弾かない。
 fun isExemptPackage(c: Context, pkg: String): Boolean {
     if (pkg == c.packageName) return true
+    if (pkg == SETTINGS_PKG) return !settingsTotpProtected(c)
     val exempt = setOf(
-        "com.android.settings", "com.miui.securitycenter",
+        "com.miui.securitycenter",
         "com.android.dialer", "com.google.android.dialer",
         "com.android.phone", "com.android.server.telecom",
         "com.android.systemui", "com.android.emergency",
@@ -1131,9 +1143,17 @@ class MdmService : Service() {
         // 従来のsuspendで起動自体を止める（フォールバック）。
         try {
             ensureAccessibilityEnabled(this)
+            // Android設定アプリのTOTP保護ポリシーを保存する。
+            // 実際に効くのはTOTP登録済みのときだけ（settingsTotpProtected参照）。
+            Prefs.get(this).edit()
+                .putBoolean("settings_totp_protected",
+                    policy.optBoolean("settings_totp_protected", false))
+                .apply()
             val blocked = mutableSetOf<String>()
             val arr = policy.optJSONArray("blocked_packages") ?: JSONArray()
             for (i in 0 until arr.length()) blocked.add(arr.optString(i))
+            // 保護ON＋TOTP登録済みなら設定アプリもブロック画面の対象に足す
+            if (settingsTotpProtected(this)) blocked.add(SETTINGS_PKG)
             blocked.remove(packageName)
             blocked.removeAll { isExemptPackage(this, it) }
             val prev = Prefs.get(this).getStringSet("blocked", emptySet()) ?: emptySet()
@@ -1144,9 +1164,14 @@ class MdmService : Service() {
                 if (toUnblock.isNotEmpty())
                     d.setPackagesSuspended(admin, toUnblock, false)
             } else {
-                val toBlock = blocked.filter { isInstalled(it) }.toTypedArray()
-                val toUnblock = prev.filter { it !in blocked && isInstalled(it) }
+                // 設定アプリはsuspendしない（起動自体を止めるとTOTP一時解除が
+                // 使えず締め出しになるため）。ブロック画面が無い間は開けてしまうが、
+                // サービス復帰で再び保護される。念のためsuspendも外しておく。
+                val toBlock = blocked.filter { it != SETTINGS_PKG && isInstalled(it) }
                     .toTypedArray()
+                val toUnblock = (prev.filter { it !in blocked && isInstalled(it) } +
+                    listOf(SETTINGS_PKG).filter { isInstalled(it) })
+                    .distinct().toTypedArray()
                 if (toBlock.isNotEmpty()) d.setPackagesSuspended(admin, toBlock, true)
                 if (toUnblock.isNotEmpty())
                     d.setPackagesSuspended(admin, toUnblock, false)
@@ -1263,6 +1288,9 @@ class MdmService : Service() {
         body.put("accessibility_running", BlockAccessibilityService.running)
         // TOTPロックの有効/無効だけ報告する（秘密鍵は絶対に送らない）
         body.put("totp_enabled", TotpGate.isEnabled(this))
+        // Android設定アプリのTOTP保護が実際に効いているか
+        // （ポリシーONかつTOTP登録済み）
+        body.put("settings_totp_protected", settingsTotpProtected(this))
         // 接続診断用: アップデート確認結果と直近エラー
         val prefs = Prefs.get(this)
         body.put("update_check_result",
