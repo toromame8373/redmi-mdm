@@ -769,6 +769,36 @@ class MainActivity : Activity() {
         layout.addView(field)
         layout.addView(button)
         layout.addView(status)
+        // アップデート確認だけはロック解除なしで使える（設定画面本体はTOTP必須のまま）。
+        // 既存の自動アップデート機構をそのまま使い、結果はこの画面に表示する。
+        layout.addView(TextView(this).apply {
+            text = "\n現在のバージョン: v" + AppUpdater.currentVersionName(this@MainActivity) +
+                "（versionCode " + AppUpdater.currentVersionCode(this@MainActivity) + "）"
+            textSize = 15f; gravity = Gravity.CENTER
+        })
+        val updateStatus = TextView(this).apply {
+            textSize = 15f; gravity = Gravity.CENTER
+        }
+        layout.addView(Button(this).apply {
+            text = "アップデートを確認"
+            setOnClickListener {
+                isEnabled = false
+                updateStatus.text = "確認中…"
+                Thread {
+                    val msg = try {
+                        AppUpdater.checkAndInstall(this@MainActivity)
+                    } catch (e: Exception) {
+                        Log.w("RedmiMDM", "lock-screen update check failed", e)
+                        "確認に失敗しました: " + (e.message ?: e.javaClass.simpleName)
+                    }
+                    runOnUiThread {
+                        updateStatus.text = msg
+                        isEnabled = true
+                    }
+                }.start()
+            }
+        })
+        layout.addView(updateStatus)
         updateCooldownUi(button, status)
     }
 
