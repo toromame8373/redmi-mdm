@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """貸出管理サーバー（Python標準ライブラリのみ）"""
-import json, os, time, secrets, hmac, struct, zlib
+import json, os, time, secrets, hmac, struct, zlib, hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
@@ -31,11 +31,16 @@ POLICY_DEFAULTS = {
     "always_on_vpn_package": "",
     "always_on_vpn_lockdown": False,
     "settings_totp_protected": False,
+    "settings_guard": True,
+    "admin_password_salt": "",
+    "admin_password_hash": "",
 }
 BOOL_KEYS = [k for k, v in POLICY_DEFAULTS.items() if isinstance(v, bool)]
 COMMANDS = ("lock", "locate", "reboot", "wipe", "ring", "message", "totp_reset",
             "update_check", "install_package", "uninstall_package",
-            "full_unlock", "full_unlock_end")
+            "full_unlock", "full_unlock_end",
+            "remote_tap", "remote_swipe", "remote_key", "remote_text",
+            "remote_launch", "remote_screenshot")
 
 def load_config():
     with open(CONFIG_PATH) as f:
@@ -287,6 +292,48 @@ details summary{cursor:pointer;font-size:14px;color:var(--muted);padding:6px 0}
   <button class="danger" onclick="askCmd('wipe')">⚠️ 初期化（ワイプ）</button>
 </div>
 
+<div class="sect"><div class="ic">🔑</div><div><h2>管理パスワード</h2>
+  <div class="desc">端末の認証画面で「パスワード」を選んで入れるパスワード</div></div></div>
+<div class="card">
+  <div id="pwstate" class="small">読み込み中…</div>
+  <label class="flabel">新しいパスワード（4文字以上）</label>
+  <input id="adminpw" type="password" autocomplete="new-password">
+  <div class="btns">
+    <button onclick="askSetPassword()">パスワードを設定・変更</button>
+    <button class="sub" onclick="askDisablePassword()">パスワードを無効化</button>
+  </div>
+  <p class="small">端末へはハッシュのみがポリシー経由で渡り、平文は保存されません。
+  次回ポーリング（最大約60秒）で端末に反映されます。</p>
+</div>
+
+<div class="sect"><div class="ic">🖱️</div><div><h2>遠隔操作</h2>
+  <div class="desc">画面を見ながらタップ・キー・文字入力（操作は端末に通知されます）</div></div></div>
+<div class="card">
+  <div class="btns">
+    <button onclick="cmd('remote_screenshot')">📷 スクリーンショット取得</button>
+    <button class="sub" onclick="loadScreenshot()">🔄 画像を再読み込み</button>
+  </div>
+  <p class="small">取得指示の後、数秒待って「画像を再読み込み」を押してください。
+  画像をクリックすると、その位置へタップを送信します（送信は次回ポーリング時、最大約60秒）。</p>
+  <div id="shotwrap" style="text-align:center"></div>
+  <div id="shotmeta" class="small"></div>
+  <div class="btns">
+    <button class="sub" onclick="cmd('remote_key','back')">⬅️ 戻る</button>
+    <button class="sub" onclick="cmd('remote_key','home')">🏠 ホーム</button>
+    <button class="sub" onclick="cmd('remote_key','recents')">🗂️ 最近のアプリ</button>
+    <button class="sub" onclick="cmd('remote_key','power')">⏻ 電源メニュー</button>
+  </div>
+  <label class="flabel">文字入力（フォーカス中の入力欄へ）</label>
+  <input id="remotetext" type="text">
+  <button class="wide" onclick="sendRemoteText()">文字を送信</button>
+  <label class="flabel">アプリ起動（パッケージ名）</label>
+  <input id="remotepkg" type="text" placeholder="com.example.app">
+  <button class="wide" onclick="sendRemoteLaunch()">アプリを起動</button>
+  <label class="flabel">スワイプ（x1,y1,x2,y2 を0〜1000で）</label>
+  <input id="remoteswipe" type="text" placeholder="500,800,500,300">
+  <button class="wide" onclick="sendRemoteSwipe()">スワイプ送信</button>
+</div>
+
 <div class="sect"><div class="ic">📦</div><div><h2>アプリ強制インストール</h2>
   <div class="desc">パッケージ名指定でAurora経由（匿名）取得し無言インストール</div></div></div>
 <div class="card">
@@ -367,7 +414,8 @@ const POLICY_LABELS=[
 ["disallow_usb_file_transfer","USBファイル転送禁止"],
 ["disallow_uninstall_apps","アプリのアンインストール禁止"],
 ["always_on_vpn_lockdown","VPNが切れたら通信を遮断（ロックダウン）"],
-["settings_totp_protected","Android設定アプリをTOTPで保護（開くときに6桁コード、10分一時解除。TOTP未登録時は効きません）"]];
+["settings_totp_protected","Android設定アプリをTOTPで保護（開くときに6桁コード、10分一時解除。TOTP未登録時は効きません）"],
+["settings_guard","設定アプリ保護・あんしんフィルター方式（設定アプリ全体＋ユーザー補助等の危険画面を認証保護。既定ON、TOTP未登録時は効きません）"]];
 const BOOLS=POLICY_LABELS.map(p=>p[0]);
 $('policies').innerHTML=POLICY_LABELS.map(([k,label])=>
   '<label class="switch-row"><span class="txt">'+label+'</span>'+
@@ -487,6 +535,35 @@ function renderDiag(s){
       active?'現在解除中（'+new Date(rep.full_unlock_until).toLocaleString()+'まで）':'期限切れ・制限中',
       (at?'開始 '+at+' ':'')+src+(active?'。期限が切れると自動で制限に戻ります。「今すぐ制限を戻す」でも復帰できます。':'')));
   }
+  if(rep.failsafe_active){
+    rows.push(diagRow('ng','フェイルセーフ','作動中（制限を緩めています）',
+      'クラッシュ回数 '+(rep.crash_count||0)+'回'+
+      (rep.last_crash_summary?'／直近: '+esc(rep.last_crash_summary):'')+
+      '。直った版へ更新するか、端末の設定画面から通常モードへ戻してください。'));
+  }
+  if(rep.backup_codes_remaining!=null){
+    const usedAt=rep.backup_code_used_at?new Date(rep.backup_code_used_at).toLocaleString():'';
+    rows.push(diagRow(rep.backup_codes_remaining>0?'ok':'warn','バックアップコード',
+      '残り '+rep.backup_codes_remaining+'個'+(usedAt?'（直近使用 '+usedAt+'）':''),
+      rep.backup_codes_remaining>0?'':'端末の設定画面から再発行してください。'));
+  }
+  if(rep.accessibility_disabled_count){
+    rows.push(diagRow('warn','ブロック画面の無効化検知',
+      rep.accessibility_disabled_count+'回'+
+      (rep.accessibility_disabled_at?'（直近 '+new Date(rep.accessibility_disabled_at).toLocaleString()+'）':''),
+      '無効化されても自動で再有効化し、その間はsuspend方式でブロックを継続します。'));
+  }
+  if(rep.settings_guard_blocked_count){
+    rows.push(diagRow('warn','設定ガード発動',
+      rep.settings_guard_blocked_count+'回'+
+      (rep.settings_guard_blocked_at?'（直近 '+new Date(rep.settings_guard_blocked_at).toLocaleString()+'）':''),
+      '設定アプリの危険画面へのアクセスをブロック画面で戻しました。'));
+  }
+  if(rep.last_remote_op_at){
+    rows.push(diagRow('ok','遠隔操作（直近）',
+      esc(rep.last_remote_op_action||'')+'（'+
+      new Date(rep.last_remote_op_at).toLocaleString()+'）',''));
+  }
   if(rep.temp_unlock_pkg){
     const at=rep.temp_unlock_at?new Date(rep.temp_unlock_at).toLocaleString():'';
     const active=rep.temp_unlock_until&&rep.temp_unlock_until>Date.now();
@@ -534,6 +611,9 @@ async function refresh(){
     '<span class="chip">管理アプリ <b>v'+(rep.app_version_code??'-')+'</b></span>'+
     (agoSec!=null?'<span class="chip '+(agoSec<180?'ok':agoSec<900?'warn':'ng')+'">最終報告 <b>'+agoText(agoSec)+'</b></span>':'');
   renderDiag(s);
+  $('pwstate').textContent=(s.policy&&s.policy.admin_password_hash)?
+    '現在の状態: 設定済み（端末の認証画面でパスワードが使えます）':
+    '現在の状態: 未設定';
   $('installresult').innerHTML=rep.install_result?
     '<p class="small">直近の結果: <b>'+esc(rep.install_result_pkg)+'</b>：'+
     esc(rep.install_result)+
@@ -723,6 +803,62 @@ async function askSavePolicy(){
     savePolicy();
 }
 
+async function askSetPassword(){
+  const pw=$('adminpw').value;
+  if(pw.length<4){toast('パスワードは4文字以上にしてください');return;}
+  if(await showConfirm({icon:'🔑',title:'管理パスワードを設定',level:'warnlvl',
+    desc:'端末の認証画面でこのパスワードでも入れるようになります。\n次回ポーリングで端末に反映されます。',
+    okLabel:'設定する'})){
+    try{
+      const r=await fetch('/api/admin/password',{method:'POST',headers:headers(),
+        body:JSON.stringify({password:pw})});
+      toast(r.ok?'パスワードを設定しました':'設定失敗（認証確認）');
+      $('adminpw').value='';refresh();
+    }catch(e){toast('設定失敗（サーバー不通）');}
+  }
+}
+async function askDisablePassword(){
+  if(await showConfirm({icon:'🔑',title:'管理パスワードを無効化',level:'warnlvl',
+    desc:'パスワードでは入れなくなります（6桁コードとバックアップコードはそのまま）。',
+    okLabel:'無効化する'})){
+    try{
+      const r=await fetch('/api/admin/password',{method:'POST',headers:headers(),
+        body:JSON.stringify({disable:true})});
+      toast(r.ok?'無効化しました':'失敗（認証確認）');refresh();
+    }catch(e){toast('失敗（サーバー不通）');}
+  }
+}
+async function loadScreenshot(){
+  try{
+    const r=await fetch('/api/admin/screenshot',{headers:headers()});
+    if(!r.ok){toast('スクリーンショットがまだありません');return;}
+    const s=await r.json();
+    $('shotwrap').innerHTML='<img id="shotimg" alt="端末画面" style="max-width:100%;border-radius:12px;cursor:pointer" src="data:image/jpeg;base64,'+s.image_b64+'">';
+    $('shotmeta').textContent='取得時刻: '+(s.at?new Date(s.at).toLocaleString():'-')+'（画像クリックでタップ送信）';
+    $('shotimg').onclick=e=>{
+      const rect=e.target.getBoundingClientRect();
+      const x=Math.round((e.clientX-rect.left)/rect.width*1000);
+      const y=Math.round((e.clientY-rect.top)/rect.height*1000);
+      cmd('remote_tap',x+','+y);
+      toast('タップ送信: '+x+', '+y);
+    };
+  }catch(e){toast('画像取得失敗（サーバー不通）');}
+}
+function sendRemoteText(){
+  const t=$('remotetext').value;
+  if(!t){toast('文字を入力してください');return;}
+  cmd('remote_text',t);
+}
+function sendRemoteLaunch(){
+  const p=$('remotepkg').value.trim();
+  if(!p){toast('パッケージ名を入力してください');return;}
+  cmd('remote_launch',p);
+}
+function sendRemoteSwipe(){
+  const t=$('remoteswipe').value.trim();
+  if(!/^\d+,\d+,\d+,\d+$/.test(t)){toast('形式: x1,y1,x2,y2（0〜1000）');return;}
+  cmd('remote_swipe',t);
+}
 async function cmd(c,text){
   try{
     const r=await fetch('/api/admin/command',{method:'POST',headers:headers(),
@@ -909,6 +1045,14 @@ class Handler(BaseHTTPRequestHandler):
             STATE["commands"] = []
             save_state(STATE)
             self.send_json({"policy": STATE["policy"], "commands": cmds})
+        elif path == "/api/admin/screenshot":
+            if not token_ok(self.headers.get("Authorization"), CONFIG["admin_token"]):
+                return self.send_json({"error": "unauthorized"}, 401)
+            shot_path = os.path.join(BASE, "screenshot.json")
+            if not os.path.exists(shot_path):
+                return self.send_json({"error": "no screenshot"}, 404)
+            with open(shot_path) as f:
+                self.send_json(json.load(f))
         elif path == "/api/admin/status":
             if not token_ok(self.headers.get("Authorization"), CONFIG["admin_token"]):
                 return self.send_json({"error": "unauthorized"}, 401)
@@ -937,6 +1081,40 @@ class Handler(BaseHTTPRequestHandler):
                     {"t": rep["received_at"], "lat": rep["lat"], "lon": rep["lon"]}]
             save_state(STATE)
             self.send_json({"ok": True})
+        elif path == "/api/device/screenshot":
+            if not token_ok(self.headers.get("Authorization"), CONFIG["device_token"]):
+                return self.send_json({"error": "unauthorized"}, 401)
+            body = self.read_json()
+            b64 = str(body.get("image_b64") or "")
+            if not b64 or len(b64) > 4_000_000:
+                return self.send_json({"error": "bad image"}, 400)
+            shot = {"image_b64": b64,
+                    "width": int(body.get("width") or 0),
+                    "height": int(body.get("height") or 0),
+                    "at": int(body.get("at") or 0),
+                    "received_at": int(time.time())}
+            with open(os.path.join(BASE, "screenshot.json"), "w") as f:
+                json.dump(shot, f)
+            self.send_json({"ok": True})
+        elif path == "/api/admin/password":
+            if not token_ok(self.headers.get("Authorization"), CONFIG["admin_token"]):
+                return self.send_json({"error": "unauthorized"}, 401)
+            body = self.read_json()
+            if body.get("disable"):
+                STATE["policy"]["admin_password_salt"] = ""
+                STATE["policy"]["admin_password_hash"] = ""
+            else:
+                pw = str(body.get("password") or "")
+                if len(pw) < 4:
+                    return self.send_json(
+                        {"error": "password too short (4+ chars)"}, 400)
+                salt = secrets.token_bytes(16)
+                dk = hashlib.pbkdf2_hmac("sha256", pw.encode(), salt,
+                                         100_000, dklen=32)
+                STATE["policy"]["admin_password_salt"] = salt.hex()
+                STATE["policy"]["admin_password_hash"] = dk.hex()
+            save_state(STATE)
+            self.send_json({"ok": True})
         elif path == "/api/admin/command":
             if not token_ok(self.headers.get("Authorization"), CONFIG["admin_token"]):
                 return self.send_json({"error": "unauthorized"}, 401)
@@ -963,6 +1141,9 @@ class Handler(BaseHTTPRequestHandler):
                 0, int(body.get("max_time_to_lock_sec", 0)))
             policy["always_on_vpn_package"] = str(
                 body.get("always_on_vpn_package") or "").strip()
+            # 管理パスワードのハッシュはポリシーフォームでは触らない
+            for k in ("admin_password_salt", "admin_password_hash"):
+                policy[k] = STATE["policy"].get(k, "")
             STATE["policy"] = policy
             save_state(STATE)
             self.send_json({"ok": True})
