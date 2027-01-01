@@ -33,7 +33,8 @@ POLICY_DEFAULTS = {
     "settings_totp_protected": False,
 }
 BOOL_KEYS = [k for k, v in POLICY_DEFAULTS.items() if isinstance(v, bool)]
-COMMANDS = ("lock", "locate", "reboot", "wipe", "ring", "message", "totp_reset", "update_check")
+COMMANDS = ("lock", "locate", "reboot", "wipe", "ring", "message", "totp_reset",
+            "update_check", "install_package", "uninstall_package")
 
 def load_config():
     with open(CONFIG_PATH) as f:
@@ -273,6 +274,22 @@ details summary{cursor:pointer;font-size:14px;color:var(--muted);padding:6px 0}
   <button class="danger" onclick="askCmd('wipe')">⚠️ 初期化（ワイプ）</button>
 </div>
 
+<div class="sect"><div class="ic">📦</div><div><h2>アプリ強制インストール</h2>
+  <div class="desc">パッケージ名指定でAurora経由（匿名）取得し無言インストール</div></div></div>
+<div class="card">
+  <label class="flabel">パッケージ名（例 com.aurora.store）</label>
+  <input id="pkgname" type="text" placeholder="com.example.app" autocomplete="off">
+  <div class="btns">
+    <button onclick="askInstall()">⬇️ 強制インストール</button>
+    <button class="sub" onclick="askUninstall()">🗑️ アンインストール</button>
+  </div>
+  <p class="small">Google Playの無料アプリのみ取得できます（有料アプリ不可）。
+  Aurora Storeの匿名認証＋非公式APIを使うため、将来壊れる可能性があります。
+  取得・インストールには数分かかる場合があり、結果は端末状態と接続診断に表示されます。
+  管理アプリ自身のアンインストールは端末側で拒否されます。</p>
+  <div id="installresult"></div>
+</div>
+
 <div class="sect"><div class="ic">🚫</div><div><h2>アプリ制限</h2>
   <div class="desc">起動するとブロック画面が出るアプリ</div></div></div>
 <div class="card">
@@ -438,6 +455,17 @@ function renderDiag(s){
     rows.push(diagRow('warn','端末の直近エラー',esc(rep.last_error)+(at?'（'+at+'）':''),
       'ポーリング失敗の記録です。続く場合は端末のTailscale接続を確認してください。'));
   }
+  if(rep.install_result){
+    const r=String(rep.install_result);
+    const at=rep.install_result_at?new Date(rep.install_result_at).toLocaleString():'';
+    const level=r.startsWith('成功')?'ok':r.startsWith('失敗')?'ng':'warn';
+    rows.push(diagRow(level,'アプリ強制インストール（直近）',
+      esc(rep.install_result_pkg)+'：'+esc(r)+
+      (rep.install_result_version?' '+esc(rep.install_result_version):'')+
+      (at?'（'+at+'）':''),
+      level==='ng'?'対処: 有料アプリ・地域制限・端末非対応・通信失敗などが考えられます。パッケージ名と端末のインターネット接続を確認してください。':
+      level==='warn'?'実行中または結果待ちです。数分待って再読み込みしてください。':''));
+  }
   if(rep.temp_unlock_pkg){
     const at=rep.temp_unlock_at?new Date(rep.temp_unlock_at).toLocaleString():'';
     const active=rep.temp_unlock_until&&rep.temp_unlock_until>Date.now();
@@ -485,6 +513,11 @@ async function refresh(){
     '<span class="chip">管理アプリ <b>v'+(rep.app_version_code??'-')+'</b></span>'+
     (agoSec!=null?'<span class="chip '+(agoSec<180?'ok':agoSec<900?'warn':'ng')+'">最終報告 <b>'+agoText(agoSec)+'</b></span>':'');
   renderDiag(s);
+  $('installresult').innerHTML=rep.install_result?
+    '<p class="small">直近の結果: <b>'+esc(rep.install_result_pkg)+'</b>：'+
+    esc(rep.install_result)+
+    (rep.install_result_version?' '+esc(rep.install_result_version):'')+
+    (rep.install_result_at?'（'+new Date(rep.install_result_at).toLocaleString()+'）':'')+'</p>':'';
   let rows=[
     ['デバイスオーナー',rep.device_owner?'<span class="pill ok">有効</span>':'<span class="pill ng">無効</span>'],
     ['管理アプリ版','versionCode '+(rep.app_version_code??'-')],
@@ -499,6 +532,10 @@ async function refresh(){
     ['アップデート確認',rep.update_check_result?
       esc(rep.update_check_result)+(rep.update_check_at?
         '（'+new Date(rep.update_check_at).toLocaleString()+'）':''):'未実行'],
+    ['強制インストール結果',rep.install_result?
+      esc(rep.install_result_pkg)+'：'+esc(rep.install_result)+
+      (rep.install_result_version?' '+esc(rep.install_result_version):'')+
+      (rep.install_result_at?'（'+new Date(rep.install_result_at).toLocaleString()+'）':''):'未実行'],
     ['ブロック一時解除',rep.temp_unlock_pkg?
       esc(rep.temp_unlock_pkg)+(rep.temp_unlock_at?
         '（'+new Date(rep.temp_unlock_at).toLocaleString()+'）':'')+
@@ -599,6 +636,26 @@ const CMD_INFO={
 async function askCmd(c){
   const info=CMD_INFO[c];if(!info)return;
   if(await showConfirm(info))cmd(c);
+}
+function pkgInput(){
+  const p=$('pkgname').value.trim();
+  if(!/^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$/.test(p)){
+    toast('パッケージ名の形式が不正です（例 com.example.app）');return null;}
+  return p;
+}
+async function askInstall(){
+  const p=pkgInput();if(!p)return;
+  if(await showConfirm({icon:'📦',title:'アプリ強制インストール',level:'',
+    desc:'このパッケージをGoogle Playから匿名取得（Aurora経由）し、\n確認なしで端末にインストールします。\n無料アプリのみ・数分かかる場合があります。',
+    target:p,okLabel:'インストールする'}))
+    cmd('install_package',p);
+}
+async function askUninstall(){
+  const p=pkgInput();if(!p)return;
+  if(await showConfirm({icon:'🗑️',title:'アプリをアンインストール',level:'warnlvl',
+    desc:'このパッケージを端末から削除します。\nアプリのデータも消えます。',
+    target:p,okLabel:'削除する'}))
+    cmd('uninstall_package',p);
 }
 async function askMessage(){
   const t=$('msgtext').value.trim();
