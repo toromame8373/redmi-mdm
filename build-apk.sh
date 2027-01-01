@@ -13,7 +13,7 @@ rm -rf "$OUT"; mkdir -p "$OUT/classes" "$OUT/res"
 "$BT/aapt2" link -o "$OUT/unsigned.apk" -I "$AJAR" \
   --manifest app/src/main/AndroidManifest.xml \
   --min-sdk-version 26 --target-sdk-version 34 \
-  --version-code 3 --version-name 0.2.1 "$OUT/res.zip"
+  --version-code 4 --version-name 0.3.0 "$OUT/res.zip"
 # 次回更新時は --version-code を上げ、version.json の versionCode/sha256 も合わせること
 
 # Kotlinコンパイル
