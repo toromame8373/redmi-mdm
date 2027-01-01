@@ -1223,7 +1223,7 @@ class BlockAccessibilityService : AccessibilityService() {
             setOnKeyListener { _, keyCode, ev ->
                 if (keyCode == KeyEvent.KEYCODE_BACK &&
                     ev.action == KeyEvent.ACTION_DOWN) {
-                    goHome(); true
+                    goBack(); true
                 } else false
             }
         }
@@ -1232,7 +1232,7 @@ class BlockAccessibilityService : AccessibilityService() {
             textSize = 22f; setTextColor(Color.WHITE); gravity = Gravity.CENTER
         })
         layout.addView(TextView(this).apply {
-            text = "\\n" + appLabel(pkg) + "\\n\\n貸出管理により起動がブロックされています。"
+            text = "\n" + appLabel(pkg) + "\n\n貸出管理により起動がブロックされています。"
             textSize = 16f; setTextColor(Color.LTGRAY); gravity = Gravity.CENTER
         })
         if (settingsAuthAvailable(this)) {
@@ -1249,18 +1249,16 @@ class BlockAccessibilityService : AccessibilityService() {
                 filters = arrayOf(InputFilter.LengthFilter(6))
                 textSize = 24f; gravity = Gravity.CENTER
                 setTextColor(Color.WHITE); setHintTextColor(Color.GRAY)
-                visibility = View.GONE
             }
             val modeButton = Button(this).apply {
                 text = "パスワードで解除"
                 visibility = if (AdminPassword.isSet(
-                        this@BlockAccessibilityService)) View.GONE
+                        this@BlockAccessibilityService)) View.VISIBLE
                     else View.GONE
                 setOnClickListener {
                     passwordMode = !passwordMode
                     field.text.clear()
                     if (passwordMode) {
-                        hint = "パスワード"
                         field.hint = "パスワード"
                         field.inputType = InputType.TYPE_CLASS_TEXT or
                             InputType.TYPE_TEXT_VARIATION_PASSWORD
@@ -1277,8 +1275,7 @@ class BlockAccessibilityService : AccessibilityService() {
                 }
             }
             val unlockButton = Button(this).apply {
-                text = "一時解除（認証コード）"
-                visibility = View.GONE
+                text = "一時解除"
                 setOnClickListener {
                     val ok = if (passwordMode)
                         TotpGate.tryUnlockPassword(
@@ -1303,16 +1300,12 @@ class BlockAccessibilityService : AccessibilityService() {
                     }
                 }
             }
-            layout.addView(Button(this).apply {
-                text = "一時解除"
-                setOnClickListener {
-                    visibility = View.GONE
-                    field.visibility = View.VISIBLE
-                    unlockButton.visibility = View.VISIBLE
-                    if (AdminPassword.isSet(this@BlockAccessibilityService))
-                        modeButton.visibility = View.VISIBLE
-                    field.requestFocus()
-                }
+            layout.addView(TextView(this).apply {
+                text = if (AdminPassword.isSet(this@BlockAccessibilityService))
+                    "6桁コードまたはパスワードで10分間だけ解除できます"
+                else "6桁コードで10分間だけ解除できます"
+                textSize = 14f; setTextColor(Color.LTGRAY)
+                gravity = Gravity.CENTER
             })
             layout.addView(field)
             layout.addView(unlockButton)
@@ -1320,15 +1313,23 @@ class BlockAccessibilityService : AccessibilityService() {
             layout.addView(status)
         }
         layout.addView(Button(this).apply {
+            text = "前の画面に戻る"
+            setOnClickListener { goBack() }
+        })
+        layout.addView(Button(this).apply {
             text = "ホームに戻る"
             setOnClickListener { goHome() }
         })
+        // FLAG_LAYOUT_IN_SCREENを付けないことで、3ボタンナビゲーション
+        // （戻る／ホーム／最近）のバーを覆わず、そのまま使えるようにする。
+        // FLAG_NOT_TOUCH_MODALでバー側のタッチも通す。
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
             android.graphics.PixelFormat.OPAQUE).apply {
+            gravity = Gravity.TOP
             softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
         }
         try {
@@ -1351,6 +1352,42 @@ class BlockAccessibilityService : AccessibilityService() {
         }
     }
 
+    // 前の画面へ戻る。ブロック対象アプリ自体は使えないままにするため、
+    // 戻った先がまだ対象アプリなら少し待って再びブロック画面を出す
+    // （設定ガードの許可画面へ戻った場合はイベント側で判定するので除く）。
+    private fun goBack() {
+        val pkg = overlayPkg
+        removeOverlay()
+        lastBlockAt = 0L
+        performGlobalAction(GLOBAL_ACTION_BACK)
+        if (pkg == null) return
+        val settingsGuardMode = pkg == SETTINGS_PKG &&
+            SettingsGuard.isEnabled(this) && !settingsTotpProtected(this)
+        if (settingsGuardMode) return
+        Handler(Looper.getMainLooper()).postDelayed({
+            try {
+                if (overlay != null) return@postDelayed
+                FullUnlock.checkExpiry(this)
+                if (FullUnlock.isActive(this) || Failsafe.isActive(this) ||
+                    TempUnlock.isAllowed(pkg)) return@postDelayed
+                val fg = rootInActiveWindow?.packageName?.toString()
+                if (fg == pkg) showOverlay(pkg)
+            } catch (e: Exception) {
+                Log.w("RedmiMDM", "recheck after back failed", e)
+            }
+        }, 700)
+    }
+
+    // 3ボタンナビゲーションの戻るでも前の画面へ戻れるようにする。
+    override fun onKeyEvent(event: KeyEvent?): Boolean {
+        if (overlay != null && event?.keyCode == KeyEvent.KEYCODE_BACK &&
+            event.action == KeyEvent.ACTION_DOWN) {
+            goBack()
+            return true
+        }
+        return super.onKeyEvent(event)
+    }
+
     private fun goHome() {
         removeOverlay()
         performGlobalAction(GLOBAL_ACTION_HOME)
@@ -1365,7 +1402,9 @@ class BlockAccessibilityService : AccessibilityService() {
 }
 
 // オーバーレイが使えない場合のフォールバック用ブロック画面。
-// 戻るボタンでも対象アプリには戻らずホームへ行く。
+// 戻るボタン／前の画面に戻るで前の画面へ戻る（対象アプリが前面に
+// 残ればアクセシビリティ側が再びブロックする）。3ボタンナビゲーション
+// が使えるよう全画面テーマにはしない（AndroidManifest参照）。
 class BlockActivity : Activity() {
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
@@ -1380,8 +1419,18 @@ class BlockActivity : Activity() {
             text = "このアプリは管理者により制限されています"
             textSize = 22f; setTextColor(Color.WHITE); gravity = Gravity.CENTER
         })
-        if (TotpGate.isEnabled(this) && pkg.isNotEmpty()) {
-            // TOTP 6桁コードでこのアプリだけ10分間一時解除できる
+        layout.addView(TextView(this).apply {
+            val label = try {
+                val ai = packageManager.getApplicationInfo(pkg, 0)
+                packageManager.getApplicationLabel(ai).toString()
+            } catch (e: Exception) { pkg }
+            text = "\n" + label + "\n\n貸出管理により起動がブロックされています。"
+            textSize = 16f; setTextColor(Color.LTGRAY); gravity = Gravity.CENTER
+        })
+        if (settingsAuthAvailable(this) && pkg.isNotEmpty()) {
+            // 6桁コード（TOTP／バックアップコード）または管理パスワードで
+            // このアプリだけ10分間一時解除できる。入力欄は最初から表示する。
+            var passwordMode = false
             val status = TextView(this).apply {
                 textSize = 15f; setTextColor(Color.rgb(252, 165, 165))
                 gravity = Gravity.CENTER
@@ -1392,14 +1441,39 @@ class BlockActivity : Activity() {
                 filters = arrayOf(InputFilter.LengthFilter(6))
                 textSize = 24f; gravity = Gravity.CENTER
                 setTextColor(Color.WHITE); setHintTextColor(Color.GRAY)
-                visibility = View.GONE
+            }
+            val modeButton = Button(this).apply {
+                text = "パスワードで解除"
+                visibility = if (AdminPassword.isSet(this@BlockActivity))
+                    View.VISIBLE else View.GONE
+                setOnClickListener {
+                    passwordMode = !passwordMode
+                    field.text.clear()
+                    if (passwordMode) {
+                        field.hint = "パスワード"
+                        field.inputType = InputType.TYPE_CLASS_TEXT or
+                            InputType.TYPE_TEXT_VARIATION_PASSWORD
+                        field.filters = arrayOf()
+                        text = "6桁コードで解除"
+                    } else {
+                        field.hint = "6桁コード"
+                        field.inputType = InputType.TYPE_CLASS_NUMBER
+                        field.filters =
+                            arrayOf(InputFilter.LengthFilter(6))
+                        text = "パスワードで解除"
+                    }
+                    field.requestFocus()
+                }
             }
             val unlockButton = Button(this).apply {
-                text = "一時解除（認証コード）"
-                visibility = View.GONE
+                text = "一時解除"
                 setOnClickListener {
-                    if (TotpGate.tryUnlock(this@BlockActivity,
-                            field.text.toString())) {
+                    val ok = if (passwordMode)
+                        TotpGate.tryUnlockPassword(this@BlockActivity,
+                            field.text.toString())
+                    else TotpGate.tryUnlock(this@BlockActivity,
+                            field.text.toString())
+                    if (ok) {
                         TempUnlock.grant(this@BlockActivity, pkg)
                         Toast.makeText(this@BlockActivity,
                             "10分間だけ解除しました", Toast.LENGTH_SHORT).show()
@@ -1421,19 +1495,22 @@ class BlockActivity : Activity() {
                     }
                 }
             }
-            layout.addView(Button(this).apply {
-                text = "一時解除"
-                setOnClickListener {
-                    visibility = View.GONE
-                    field.visibility = View.VISIBLE
-                    unlockButton.visibility = View.VISIBLE
-                    field.requestFocus()
-                }
+            layout.addView(TextView(this).apply {
+                text = if (AdminPassword.isSet(this@BlockActivity))
+                    "6桁コードまたはパスワードで10分間だけ解除できます"
+                else "6桁コードで10分間だけ解除できます"
+                textSize = 14f; setTextColor(Color.LTGRAY)
+                gravity = Gravity.CENTER
             })
             layout.addView(field)
             layout.addView(unlockButton)
+            layout.addView(modeButton)
             layout.addView(status)
         }
+        layout.addView(Button(this).apply {
+            text = "前の画面に戻る"
+            setOnClickListener { finish() }
+        })
         layout.addView(Button(this).apply {
             text = "ホームに戻る"
             setOnClickListener { goHome() }
@@ -1450,7 +1527,7 @@ class BlockActivity : Activity() {
     }
 
     @Deprecated("deprecated")
-    override fun onBackPressed() { goHome() }
+    override fun onBackPressed() { finish() }
 }
 
 // 管理画面から送られたメッセージを全画面表示する。
