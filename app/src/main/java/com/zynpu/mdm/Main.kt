@@ -25,12 +25,17 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 class AdminReceiver : DeviceAdminReceiver() {
+    override fun onEnabled(context: Context, intent: Intent) {
+        grantOwnPermissions(context)
+    }
+
     override fun onProfileProvisioningComplete(context: Context, intent: Intent) {
         try {
             val dpm = context.getSystemService(DevicePolicyManager::class.java)
             dpm.setProfileEnabled(ComponentName(context, AdminReceiver::class.java))
         } catch (e: Exception) {
         }
+        grantOwnPermissions(context)
     }
 }
 
@@ -81,9 +86,32 @@ object Prefs {
 fun adminComponent(c: Context) = ComponentName(c, AdminReceiver::class.java)
 fun dpm(c: Context) = c.getSystemService(DevicePolicyManager::class.java)
 
+// デバイスオーナーとして自アプリの権限を自動許可する。
+// 位置情報は「常に許可」にするため、まずFINE/COARSE、次にBACKGROUNDの順で付与する。
+fun grantOwnPermissions(c: Context) {
+    try {
+        val d = dpm(c); val admin = adminComponent(c)
+        if (!d.isDeviceOwnerApp(c.packageName)) return
+        for (p in listOf(Manifest.permission.ACCESS_FINE_LOCATION,
+                         Manifest.permission.ACCESS_COARSE_LOCATION,
+                         Manifest.permission.POST_NOTIFICATIONS,
+                         Manifest.permission.ACCESS_BACKGROUND_LOCATION)) {
+            try {
+                d.setPermissionGrantState(admin, c.packageName, p,
+                    DevicePolicyManager.PERMISSION_GRANT_STATE_GRANTED)
+            } catch (e: Exception) {
+                Log.w("RedmiMDM", "grant $p failed", e)
+            }
+        }
+    } catch (e: Exception) {
+        Log.w("RedmiMDM", "grantOwnPermissions failed", e)
+    }
+}
+
 class MainActivity : Activity() {
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
+        grantOwnPermissions(this)
         val layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; setPadding(48, 48, 48, 48)
         }
@@ -123,6 +151,7 @@ class MainActivity : Activity() {
 
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(c: Context, i: Intent) {
+        grantOwnPermissions(c)
         // サーバー未設定でも自動アップデート確認のためサービスを起動する
         c.startForegroundService(Intent(c, MdmService::class.java))
     }
@@ -139,6 +168,9 @@ class MdmService : Service() {
     override fun onBind(i: Intent?) = null
 
     override fun onStartCommand(i: Intent?, flags: Int, startId: Int): Int {
+        // startForeground(type=location)より前に権限を付与する。
+        // 順序が逆だと位置情報未許可でSecurityExceptionになりクラッシュする。
+        grantOwnPermissions(this)
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(
             NotificationChannel("mdm", "貸出管理", NotificationManager.IMPORTANCE_LOW))
@@ -147,29 +179,48 @@ class MdmService : Service() {
             .setContentText("位置情報・アプリ制限を管理しています")
             .setSmallIcon(android.R.drawable.ic_dialog_info)
             .setOngoing(true).build()
-        startForeground(1, notif)
-        grantLocationPermission()
+        startForegroundSafely(notif)
         if (loopStarted.compareAndSet(false, true)) {
             exec.execute { loop() }
         }
         return START_STICKY
     }
 
-    override fun onDestroy() { running = false; super.onDestroy() }
-
-    private fun grantLocationPermission() {
-        try {
-            val d = dpm(this); val admin = adminComponent(this)
-            if (d.isDeviceOwnerApp(packageName)) {
-                for (p in listOf(Manifest.permission.ACCESS_FINE_LOCATION,
-                                 Manifest.permission.ACCESS_COARSE_LOCATION,
-                                 Manifest.permission.POST_NOTIFICATIONS)) {
-                    d.setPermissionGrantState(admin, packageName, p,
-                        DevicePolicyManager.PERMISSION_GRANT_STATE_GRANTED)
-                }
+    // 位置情報権限があればlocationタイプ、無ければspecialUseタイプで起動する。
+    // どちらでも絶対にクラッシュさせない。
+    private fun startForegroundSafely(notif: Notification) {
+        val hasLocation =
+            checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) ==
+                PackageManager.PERMISSION_GRANTED ||
+            checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) ==
+                PackageManager.PERMISSION_GRANTED
+        if (hasLocation && Build.VERSION.SDK_INT >= 29) {
+            try {
+                startForeground(1, notif,
+                    android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION)
+                return
+            } catch (e: Exception) {
+                Log.w("RedmiMDM", "startForeground(location) failed", e)
             }
-        } catch (e: Exception) { }
+        }
+        if (Build.VERSION.SDK_INT >= 34) {
+            try {
+                startForeground(1, notif,
+                    android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                return
+            } catch (e: Exception) {
+                Log.w("RedmiMDM", "startForeground(specialUse) failed", e)
+            }
+        }
+        try {
+            @Suppress("DEPRECATION")
+            startForeground(1, notif)
+        } catch (e: Exception) {
+            Log.e("RedmiMDM", "startForeground failed entirely", e)
+        }
     }
+
+    override fun onDestroy() { running = false; super.onDestroy() }
 
     private fun loop() {
         while (running) {
