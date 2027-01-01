@@ -2549,17 +2549,32 @@ class MainActivity : Activity() {
 
 fun deviceHttp(c: Context, method: String, path: String, body: JSONObject?): JSONObject? {
     val base = Prefs.server(c); if (base.isEmpty()) return null
-    val conn = URL(base + path).openConnection() as HttpURLConnection
-    conn.requestMethod = method
-    conn.connectTimeout = 15_000; conn.readTimeout = 15_000
-    conn.setRequestProperty("Authorization", "Bearer " + Prefs.token(c))
-    if (body != null) {
-        conn.doOutput = true
-        conn.setRequestProperty("Content-Type", "application/json")
-        OutputStreamWriter(conn.outputStream).use { it.write(body.toString()) }
+    // モバイル回線経由ではTCP接続が間欠的にタイムアウトすることがある
+    // （SYNはサーバーに届くが確立しない）。短めのタイムアウトで
+    // 最大3回まで再試行し、一過性の失敗でpoll/reportを落とさない。
+    var lastError: Exception? = null
+    for (attempt in 1..3) {
+        try {
+            val conn = URL(base + path).openConnection() as HttpURLConnection
+            conn.requestMethod = method
+            conn.connectTimeout = 8_000; conn.readTimeout = 15_000
+            conn.setRequestProperty("Authorization", "Bearer " + Prefs.token(c))
+            if (body != null) {
+                conn.doOutput = true
+                conn.setRequestProperty("Content-Type", "application/json")
+                OutputStreamWriter(conn.outputStream).use { it.write(body.toString()) }
+            }
+            val text = conn.inputStream.bufferedReader().readText()
+            return if (text.isBlank()) JSONObject() else JSONObject(text)
+        } catch (e: Exception) {
+            lastError = e
+            Log.w("RedmiMDM", "deviceHttp $path attempt $attempt failed", e)
+            if (attempt < 3) {
+                try { Thread.sleep(1_000L * attempt) } catch (e2: Exception) { }
+            }
+        }
     }
-    val text = conn.inputStream.bufferedReader().readText()
-    return if (text.isBlank()) JSONObject() else JSONObject(text)
+    throw lastError ?: Exception("deviceHttp failed")
 }
 
 fun ringDevice(c: Context) {
