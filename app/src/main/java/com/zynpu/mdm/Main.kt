@@ -143,20 +143,41 @@ object TotpGate {
     fun cooldownRemainingMs(c: Context): Long =
         maxOf(0L, Prefs.get(c).getLong(KEY_COOLDOWN, 0) - System.currentTimeMillis())
 
-    // ロック解除の試行。成功で失敗回数をリセット、5回連続失敗で60秒クールダウン。
-    fun tryUnlock(c: Context, code: String): Boolean {
+    // ロック解除の試行（6桁コード欄: TOTPまたは未使用バックアップコード）。
+    fun tryUnlock(c: Context, code: String): Boolean =
+        tryUnlockAny(c, code, passwordMode = false)
+
+    // パスワード欄の試行（管理画面で設定したパスワード）。
+    fun tryUnlockPassword(c: Context, password: String): Boolean =
+        tryUnlockAny(c, password, passwordMode = true)
+
+    // 試行回数制限・クールダウンは全方式共通。
+    // 5回連続失敗でクールダウンし、繰り返すほど長く止まる
+    // （1分→5分→15分→60分）。成功でリセット。
+    private fun tryUnlockAny(c: Context, input: String,
+                             passwordMode: Boolean): Boolean {
         if (cooldownRemainingMs(c) > 0) return false
-        if (Totp.verify(secret(c), code)) {
-            Prefs.get(c).edit().remove(KEY_FAILS).remove(KEY_COOLDOWN).apply()
+        val ok = if (passwordMode) {
+            AdminPassword.verify(c, input)
+        } else {
+            Totp.verify(secret(c), input) || BackupCodes.tryUse(c, input)
+        }
+        if (ok) {
+            Prefs.get(c).edit().remove(KEY_FAILS).remove(KEY_COOLDOWN)
+                .remove("totp_cooldown_level").apply()
             return true
         }
         val p = Prefs.get(c)
         val fails = p.getInt(KEY_FAILS, 0) + 1
         val e = p.edit()
         if (fails >= MAX_FAILS) {
-            e.putLong(KEY_COOLDOWN, System.currentTimeMillis() + COOLDOWN_MS)
+            val level = p.getInt("totp_cooldown_level", 0)
+            val durations = longArrayOf(60_000L, 300_000L, 900_000L, 3_600_000L)
+            val ms = durations[minOf(level, durations.size - 1)]
+            e.putLong(KEY_COOLDOWN, System.currentTimeMillis() + ms)
+            e.putInt("totp_cooldown_level", level + 1)
             e.remove(KEY_FAILS)
-            Log.w("RedmiMDM", "TOTP cooldown started")
+            Log.w("RedmiMDM", "auth cooldown started level=$level ms=$ms")
         } else {
             e.putInt(KEY_FAILS, fails)
         }
@@ -173,7 +194,103 @@ object TotpGate {
             .putBoolean(KEY_ENABLED, false)
             .remove(KEY_FAILS).remove(KEY_COOLDOWN)
             .apply()
+        BackupCodes.clear(c)
         Log.i("RedmiMDM", "TOTP reset by admin command")
+    }
+}
+
+// バックアップコード（緊急用、v0.5.3以降）。
+// 認証アプリが使えない場面（認証アプリ側の端末が完全放電・故障等）でも
+// 管理者画面へ入れるよう、TOTP登録時に8個発行する使い捨てコード。
+// 端末内には平文で保存せずSHA-256ハッシュだけを保存し、
+// 1回使ったら無効化する。コード自体はサーバーへ送らない
+// （使用した事実と残り個数だけ報告する）。
+object BackupCodes {
+    const val COUNT = 10
+
+    private fun hash(code: String): String =
+        MessageDigest.getInstance("SHA-256")
+            .digest(code.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+
+    private fun normalize(input: String): String =
+        input.filter { it.isDigit() }
+
+    fun remaining(c: Context): Int =
+        (Prefs.get(c).getStringSet("backup_code_hashes", emptySet())
+            ?: emptySet()).size
+
+    // 新しいコードを発行する（旧コードは全て無効化）。
+    // 返り値は表示用の平文コード一覧（この場でだけ表示し、保存しない）。
+    fun generate(c: Context): List<String> {
+        val rnd = java.security.SecureRandom()
+        val codes = mutableListOf<String>()
+        val hashes = mutableSetOf<String>()
+        while (codes.size < COUNT) {
+            val digits = (1..6).joinToString("") { rnd.nextInt(10).toString() }
+            if (hash(digits) in hashes) continue
+            hashes.add(hash(digits))
+            codes.add(digits)
+        }
+        Prefs.get(c).edit()
+            .putStringSet("backup_code_hashes", hashes)
+            .putLong("backup_codes_issued_at", System.currentTimeMillis())
+            .apply()
+        Log.i("RedmiMDM", "backup codes generated ($COUNT)")
+        return codes
+    }
+
+    // コード一致判定。成功したらそのコードを無効化する（使い捨て）。
+    // 試行回数制限・クールダウンはTotpGate側で共通に掛ける
+    // （6桁は総当たりに弱いため、失敗が続くと長めに止まる）。
+    fun tryUse(c: Context, input: String): Boolean {
+        val digits = normalize(input)
+        if (digits.length != 6) return false
+        val hashes = (Prefs.get(c).getStringSet("backup_code_hashes", emptySet())
+            ?: emptySet()).toMutableSet()
+        if (hash(digits) !in hashes) return false
+        hashes.remove(hash(digits))
+        Prefs.get(c).edit()
+            .putStringSet("backup_code_hashes", hashes)
+            .putLong("backup_code_used_at", System.currentTimeMillis())
+            .apply()
+        Log.i("RedmiMDM", "backup code used, remaining=${hashes.size}")
+        return true
+    }
+
+    fun clear(c: Context) {
+        Prefs.get(c).edit()
+            .remove("backup_code_hashes")
+            .apply()
+    }
+}
+
+
+// 管理画面（Web）で設定するパスワード。端末へはポリシー経由で
+// ソルト＋PBKDF2ハッシュだけが渡り、平文は端末に置かない。
+object AdminPassword {
+    fun isSet(c: Context): Boolean =
+        (Prefs.get(c).getString("admin_password_hash", "") ?: "").isNotEmpty()
+
+    fun verify(c: Context, password: String): Boolean {
+        val saltHex = Prefs.get(c).getString("admin_password_salt", "") ?: ""
+        val hashHex = Prefs.get(c).getString("admin_password_hash", "") ?: ""
+        if (saltHex.isEmpty() || hashHex.isEmpty() || password.isEmpty())
+            return false
+        return try {
+            val salt = saltHex.chunked(2).map { it.toInt(16).toByte() }
+                .toByteArray()
+            val spec = javax.crypto.spec.PBEKeySpec(
+                password.toCharArray(), salt, 100_000, 256)
+            val dk = javax.crypto.SecretKeyFactory
+                .getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded
+            val actual = dk.joinToString("") { "%02x".format(it) }
+            java.security.MessageDigest.isEqual(
+                actual.toByteArray(), hashHex.lowercase().toByteArray())
+        } catch (e: Exception) {
+            Log.w("RedmiMDM", "admin password verify failed", e)
+            false
+        }
     }
 }
 
@@ -225,6 +342,19 @@ object AppUpdater {
         recordResult(c, "失敗: " + (e.message ?: e.javaClass.simpleName))
         throw e
       }
+    }
+
+    // 確認のみ（インストールしない）。一括確認用。
+    // 戻り値: (最新か, 表示メッセージ)
+    fun checkOnly(c: Context): Pair<Boolean, String> {
+        val info = fetchJson(
+            "https://raw.githubusercontent.com/toromame8373/redmi-mdm/main/version.json")
+        val remoteCode = info.optLong("versionCode", -1)
+        val currentCode = currentVersionCode(c)
+        return if (remoteCode <= currentCode)
+            true to "最新です（versionCode $currentCode）"
+        else
+            false to "新しい版があります（versionCode $currentCode → $remoteCode）"
     }
 
     private fun fetchJson(url: String): JSONObject {
@@ -348,6 +478,21 @@ fun ensureAccessibilityEnabled(c: Context) {
             Log.i("RedmiMDM", "accessibility service enabled via DPM")
         }
         d.setSecureSetting(admin, Settings.Secure.ACCESSIBILITY_ENABLED, "1")
+        // 他のアクセシビリティサービス（回避ツール等）を有効化できないよう
+        // 許可リストを自アプリ＋現在有効なものに制限する。
+        // ※自サービスのトグル自体をロックするAPIはAndroidに無いため、
+        //   無効化されたら監視で即再有効化＋suspend代替＋報告で対処する。
+        try {
+            val am = c.getSystemService(
+                android.view.accessibility.AccessibilityManager::class.java)
+            val enabledPkgs = am.getEnabledAccessibilityServiceList(
+                android.accessibilityservice.AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
+                .map { it.resolveInfo.serviceInfo.packageName }.toMutableSet()
+            enabledPkgs.add(c.packageName)
+            d.setPermittedAccessibilityServices(admin, enabledPkgs.toList())
+        } catch (e: Exception) {
+            Log.w("RedmiMDM", "setPermittedAccessibilityServices failed", e)
+        }
     } catch (e: Exception) {
         Log.w("RedmiMDM", "ensureAccessibilityEnabled failed", e)
     }
@@ -357,10 +502,94 @@ const val SETTINGS_PKG = "com.android.settings"
 
 // Android設定アプリのTOTP保護が今有効か。
 // ポリシーONかつTOTP登録済みのときだけ有効（未登録なら締め出し防止で無効）。
+
+// フェイルセーフ（v0.5.3以降）。
+// 短時間（10分以内）に3回クラッシュしたらフェイルセーフモードに入り、
+// 端末が使えなくなる事態を避けるため制限を最小限に緩める
+// （ブロック画面・サスペンド・各種ポリシー制限を外す。
+// デバイスオーナー自体は維持）。管理者がTOTP／バックアップコード／
+// パスワードで入って解除すると通常モードへ戻る。
+// アップデート確認・一括確認はフェイルセーフ中もできる。
+object Failsafe {
+    const val WINDOW_MS = 10 * 60_000L
+    const val THRESHOLD = 3
+    @Volatile private var installed = false
+
+    fun isActive(c: Context): Boolean =
+        Prefs.get(c).getBoolean("failsafe_active", false)
+
+    fun crashCount(c: Context): Int =
+        Prefs.get(c).getInt("crash_count", 0)
+
+    // 未捕捉例外ハンドラを仕掛ける（各コンポーネント起動時に呼ぶ）。
+    fun install(c: Context) {
+        if (installed) return
+        installed = true
+        val appContext = c.applicationContext
+        val prev = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, e ->
+            try { recordCrash(appContext, e) } catch (e2: Exception) { }
+            if (prev != null) prev.uncaughtException(thread, e)
+            else {
+                android.os.Process.killProcess(android.os.Process.myPid())
+                kotlin.system.exitProcess(10)
+            }
+        }
+    }
+
+    private fun recordCrash(c: Context, e: Throwable) {
+        val now = System.currentTimeMillis()
+        val p = Prefs.get(c)
+        val windowStart = p.getLong("crash_window_start", 0L)
+        val count = if (now - windowStart > WINDOW_MS) 1
+                    else p.getInt("crash_count", 0) + 1
+        val summary = (e.javaClass.name + ": " + (e.message ?: "")).take(300)
+        val editor = p.edit()
+            .putInt("crash_count", count)
+            .putLong("crash_window_start",
+                if (now - windowStart > WINDOW_MS) now else windowStart)
+            .putLong("last_crash_at", now)
+            .putString("last_crash_summary", summary)
+        if (count >= THRESHOLD && !isActive(c)) {
+            editor.putBoolean("failsafe_active", true)
+                .putLong("failsafe_since", now)
+            Log.w("RedmiMDM", "failsafe entered after $count crashes")
+        }
+        // プロセスが死ぬ直前なので同期書き込みする
+        editor.commit()
+        if (count >= THRESHOLD) {
+            try { liftAllRestrictions(c) } catch (e2: Exception) { }
+        }
+    }
+
+    // 正常起動が続いたらカウンタをリセットする（サービスループから呼ぶ）。
+    fun resetCounterIfStable(c: Context) {
+        val p = Prefs.get(c)
+        val last = p.getLong("last_crash_at", 0L)
+        if (!isActive(c) && crashCount(c) > 0 && last != 0L &&
+            System.currentTimeMillis() - last > WINDOW_MS) {
+            p.edit().putInt("crash_count", 0).apply()
+            Log.i("RedmiMDM", "crash counter reset (stable)")
+        }
+    }
+
+    // 管理者が通常モードへ戻す。
+    fun exit(c: Context) {
+        Prefs.get(c).edit()
+            .putBoolean("failsafe_active", false)
+            .putInt("crash_count", 0)
+            .apply()
+        reapplyStoredPolicy(c)
+        Log.i("RedmiMDM", "failsafe exited by admin")
+    }
+}
+
 // 緊急用の一時完全制限解除（FullUnlock）中は無効。
 fun settingsTotpProtected(c: Context): Boolean =
-    Prefs.get(c).getBoolean("settings_totp_protected", false) &&
-        TotpGate.isEnabled(c) && !FullUnlock.isActive(c)
+    (Prefs.get(c).getBoolean("settings_totp_protected", false) ||
+        Prefs.get(c).getBoolean("settings_guard", true)) &&
+        TotpGate.isEnabled(c) && !FullUnlock.isActive(c) &&
+        !Failsafe.isActive(c)
 
 // ブロック対象にされても絶対に弾かないパッケージ（自アプリ・電話・
 // システムUI・ランチャー等）。誤って入れられても端末が使えなくならないため。
@@ -503,6 +732,8 @@ fun liftAllRestrictions(c: Context) {
             if (toUnblock.isNotEmpty())
                 d.setPackagesSuspended(admin, toUnblock, false)
         } catch (e: Exception) { Log.w("RedmiMDM", "lift suspend failed", e) }
+        try { d.setPermittedAccessibilityServices(admin, null) }
+        catch (e: Exception) { }
         // 自アプリのアンインストール禁止だけは維持（安全のため）
         try { d.setUninstallBlocked(admin, c.packageName, true) }
         catch (e: Exception) { }
@@ -530,13 +761,19 @@ fun applyPolicy(c: Context, policy: JSONObject) {
             .putString("last_policy_json", policy.toString())
             .putBoolean("settings_totp_protected",
                 policy.optBoolean("settings_totp_protected", false))
+            .putBoolean("settings_guard",
+                policy.optBoolean("settings_guard", true))
+            .putString("admin_password_salt",
+                policy.optString("admin_password_salt", ""))
+            .putString("admin_password_hash",
+                policy.optString("admin_password_hash", ""))
             .apply()
     } catch (e: Exception) { }
     val d = dpm(c); val admin = adminComponent(c)
     if (!d.isDeviceOwnerApp(c.packageName)) return
     // 一時完全制限解除中はポリシーを適用せず、制限が外れた状態を維持する
     // （新しいポリシーは保存済みなので、期限切れ・手動復帰で反映される）。
-    if (FullUnlock.isActive(c)) {
+    if (FullUnlock.isActive(c) || Failsafe.isActive(c)) {
         liftAllRestrictions(c)
         return
     }
@@ -646,13 +883,31 @@ class BlockAccessibilityService : AccessibilityService() {
     private var lastBlockAt = 0L
 
     override fun onServiceConnected() {
+        Failsafe.install(this)
+        RemoteControl.service = this
         running = true
         Log.i("RedmiMDM", "BlockAccessibilityService connected")
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
         running = false
+        if (RemoteControl.service === this) RemoteControl.service = null
         removeOverlay()
+        // 無効化されたら記録して即再有効化を試み、ブロック対象は
+        // suspend方式へ即切替する（applyPolicyがサービス停止を検知）。
+        try {
+            val p = Prefs.get(this)
+            p.edit()
+                .putLong("accessibility_disabled_at", System.currentTimeMillis())
+                .putInt("accessibility_disabled_count",
+                    p.getInt("accessibility_disabled_count", 0) + 1)
+                .apply()
+            Log.w("RedmiMDM", "BlockAccessibilityService unbound (disabled?)")
+            ensureAccessibilityEnabled(this)
+            reapplyStoredPolicy(this)
+        } catch (e: Exception) {
+            Log.w("RedmiMDM", "accessibility watchdog failed", e)
+        }
         return super.onUnbind(intent)
     }
 
@@ -665,9 +920,35 @@ class BlockAccessibilityService : AccessibilityService() {
         // 緊急用の一時完全制限解除中はブロック画面を出さない。
         // 期限切れならここで制限へ復帰させる。
         FullUnlock.checkExpiry(this)
-        if (FullUnlock.isActive(this)) {
+        if (FullUnlock.isActive(this) || Failsafe.isActive(this)) {
             if (overlay != null) removeOverlay()
             return
+        }
+        // 設定アプリの危険な画面（ユーザー補助・デバイス管理・セキュリティ・
+        // アプリ情報・開発者向け等）へ行ったらブロック画面で戻す。
+        // 全体保護（settingsTotpProtected）がOFFでもここは守る。
+        // TOTP未登録時は締め出し防止のため効かせない。
+        // 一時完全制限解除中・TOTP一時解除中は通す。
+        if (pkg == SETTINGS_PKG && TotpGate.isEnabled(this) &&
+            !TempUnlock.isAllowed(SETTINGS_PKG)) {
+            val cls = event.className?.toString() ?: ""
+            val dangerous = listOf("Accessibility", "DeviceAdmin",
+                "SecuritySettings", "AppInfo", "InstalledAppDetails",
+                "DevelopmentSettings", "Credential", "VpnSettings",
+                "UserSettings", "ResetDashboard", "FactoryReset",
+                "PrivateDns", "ManageApplications")
+            if (dangerous.any { cls.contains(it, ignoreCase = true) }) {
+                val p = Prefs.get(this)
+                p.edit()
+                    .putLong("settings_guard_blocked_at",
+                        System.currentTimeMillis())
+                    .putInt("settings_guard_blocked_count",
+                        p.getInt("settings_guard_blocked_count", 0) + 1)
+                    .apply()
+                Log.i("RedmiMDM", "settings guard blocked: $cls")
+                showOverlay(SETTINGS_PKG)
+                return
+            }
         }
         val blocked = Prefs.get(this).getStringSet("blocked", emptySet())
             ?: emptySet()
@@ -686,6 +967,38 @@ class BlockAccessibilityService : AccessibilityService() {
             // 別のアプリ（ホーム等）へ移ったらオーバーレイを外す
             removeOverlay()
         }
+    }
+
+    // 一目で分かる大きな状態表示（色と記号付き）。
+    private fun bigStatusText(): String {
+        return if (FullUnlock.isActive(this)) {
+            val remainMin = (FullUnlock.remainingMs(this) + 59_999) / 60_000
+            val untilText = java.text.SimpleDateFormat("HH:mm",
+                java.util.Locale.JAPAN).format(java.util.Date(FullUnlock.until(this)))
+            "🔓 一時解除中\nあと約${remainMin}分（${untilText}まで）\n" +
+                "管理者により一時的に制限が外されています。" +
+                "時間が過ぎると自動で制限に戻ります。"
+        } else {
+            "🔒 制限中\n管理ポリシーが適用されています"
+        }
+    }
+
+    private fun connectionStatusText(): String {
+        if (Prefs.server(this).isEmpty()) return "❓ 接続先が未設定です"
+        val lastOk = Prefs.get(this).getLong("last_poll_ok_at", 0L)
+        if (lastOk == 0L) return "⚠️ まだ接続できていません"
+        val agoMin = (System.currentTimeMillis() - lastOk) / 60_000
+        val atText = java.text.SimpleDateFormat("HH:mm",
+            java.util.Locale.JAPAN).format(java.util.Date(lastOk))
+        return if (agoMin < 5) "✅ 接続OK（最終確認 ${atText}）"
+               else "⚠️ 接続できていません（最終確認 ${atText}）"
+    }
+
+    private fun connectionStatusColor(): Int {
+        val lastOk = Prefs.get(this).getLong("last_poll_ok_at", 0L)
+        return if (Prefs.server(this).isNotEmpty() && lastOk != 0L &&
+            System.currentTimeMillis() - lastOk < 5 * 60_000)
+            Color.rgb(27, 94, 32) else Color.rgb(230, 81, 0)
     }
 
     private fun appLabel(pkg: String): String = try {
@@ -931,19 +1244,29 @@ class MainActivity : Activity() {
     private var currentScreen = "home"
     private val handler = Handler(Looper.getMainLooper())
     private var homeStatusView: TextView? = null
+    private var homeConnView: TextView? = null
     // 管理者画面の自動ロック: 一定時間操作がなければTOTPロックへ戻す。
     // 一時完全制限解除の期限管理とは別（ロックしても解除は継続）。
     private var needsRelock = false
     private val autoLockRunnable = Runnable {
         if (unlocked && (currentScreen == "settings" ||
-                currentScreen == "enroll")) {
+                currentScreen == "enroll" || currentScreen == "connedit" ||
+                currentScreen == "backupcodes")) {
             lockAdmin()
         }
     }
     private val homeTicker = object : Runnable {
         override fun run() {
             if (currentScreen == "home") {
-                homeStatusView?.text = restrictionStatusText()
+                homeStatusView?.let {
+                    it.text = bigStatusText()
+                    it.setTextColor(if (FullUnlock.isActive(this@MainActivity))
+                        Color.rgb(230, 81, 0) else Color.rgb(27, 94, 32))
+                }
+                homeConnView?.let {
+                    it.text = connectionStatusText()
+                    it.setTextColor(connectionStatusColor())
+                }
                 handler.postDelayed(this, 30_000)
             }
         }
@@ -951,6 +1274,7 @@ class MainActivity : Activity() {
 
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
+        Failsafe.install(this)
         grantOwnPermissions(this)
         FullUnlock.checkExpiry(this)
         // サーバー未設定でも自動アップデート確認のためサービスを起動する
@@ -979,7 +1303,8 @@ class MainActivity : Activity() {
         if (needsRelock) {
             needsRelock = false
             enrolling = false
-            if (currentScreen == "settings" || currentScreen == "enroll") {
+            if (currentScreen == "settings" || currentScreen == "enroll" ||
+                currentScreen == "connedit") {
                 if (TotpGate.isEnabled(this)) showLock() else showHome()
             }
         }
@@ -1004,7 +1329,7 @@ class MainActivity : Activity() {
         handler.removeCallbacks(autoLockRunnable)
         val sec = autoLockSec()
         if (unlocked && sec > 0 && (currentScreen == "settings" ||
-                currentScreen == "enroll")) {
+                currentScreen == "enroll" || currentScreen == "connedit")) {
             handler.postDelayed(autoLockRunnable, sec * 1000L)
         }
     }
@@ -1022,6 +1347,8 @@ class MainActivity : Activity() {
         when {
             // 登録画面からは、認証済み（再登録）の場合だけ設定画面へ戻れる。
             enrolling && unlocked -> { enrolling = false; showSettings() }
+            currentScreen == "connedit" || currentScreen == "backupcodes" ->
+                showSettings()
             currentScreen == "home" -> finish()
             else -> {
                 // 管理者画面から借りる人向け画面へ戻ったら認証は切る
@@ -1044,6 +1371,38 @@ class MainActivity : Activity() {
         } else {
             "現在の状態: 制限中（管理ポリシーが適用されています）"
         }
+    }
+
+    // 一目で分かる大きな状態表示（色と記号付き）。
+    private fun bigStatusText(): String {
+        return if (FullUnlock.isActive(this)) {
+            val remainMin = (FullUnlock.remainingMs(this) + 59_999) / 60_000
+            val untilText = java.text.SimpleDateFormat("HH:mm",
+                java.util.Locale.JAPAN).format(java.util.Date(FullUnlock.until(this)))
+            "🔓 一時解除中\nあと約${remainMin}分（${untilText}まで）\n" +
+                "管理者により一時的に制限が外されています。" +
+                "時間が過ぎると自動で制限に戻ります。"
+        } else {
+            "🔒 制限中\n管理ポリシーが適用されています"
+        }
+    }
+
+    private fun connectionStatusText(): String {
+        if (Prefs.server(this).isEmpty()) return "❓ 接続先が未設定です"
+        val lastOk = Prefs.get(this).getLong("last_poll_ok_at", 0L)
+        if (lastOk == 0L) return "⚠️ まだ接続できていません"
+        val agoMin = (System.currentTimeMillis() - lastOk) / 60_000
+        val atText = java.text.SimpleDateFormat("HH:mm",
+            java.util.Locale.JAPAN).format(java.util.Date(lastOk))
+        return if (agoMin < 5) "✅ 接続OK（最終確認 ${atText}）"
+               else "⚠️ 接続できていません（最終確認 ${atText}）"
+    }
+
+    private fun connectionStatusColor(): Int {
+        val lastOk = Prefs.get(this).getLong("last_poll_ok_at", 0L)
+        return if (Prefs.server(this).isNotEmpty() && lastOk != 0L &&
+            System.currentTimeMillis() - lastOk < 5 * 60_000)
+            Color.rgb(27, 94, 32) else Color.rgb(230, 81, 0)
     }
 
     private fun appLabel(pkg: String): String = try {
@@ -1087,58 +1446,207 @@ class MainActivity : Activity() {
         return out
     }
 
+    // ---- 見た目ヘルパー（外部ライブラリなし、プログラムで描画） ----
+    private fun dp(v: Int): Int =
+        (v * resources.displayMetrics.density).toInt()
+
+    private fun roundedBg(color: Int, radiusDp: Int = 16,
+                          strokeColor: Int? = null): android.graphics.drawable.GradientDrawable =
+        android.graphics.drawable.GradientDrawable().apply {
+            shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+            cornerRadius = dp(radiusDp).toFloat()
+            setColor(color)
+            if (strokeColor != null) setStroke(dp(2), strokeColor)
+        }
+
+    // 白いカード風の区切り。画面の各セクションをこれに入れる。
+    private fun card(strokeColor: Int? = null): LinearLayout =
+        LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBg(Color.argb(242, 255, 255, 255), 20, strokeColor)
+            setPadding(dp(20), dp(18), dp(20), dp(18))
+            elevation = dp(2).toFloat()
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(16)
+            }
+        }
+
+    private fun cardTitle(text: String, color: Int): TextView =
+        TextView(this).apply {
+            this.text = text
+            textSize = 18f
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            setTextColor(color)
+            setPadding(0, 0, 0, dp(8))
+        }
+
+    private fun bodyText(text: String, size: Float = 16f): TextView =
+        TextView(this).apply {
+            this.text = text
+            textSize = size
+            setTextColor(Color.rgb(33, 33, 33))
+            setLineSpacing(0f, 1.25f)
+        }
+
+    private fun addCard(parent: LinearLayout, title: String, body: String,
+                        titleColor: Int, strokeColor: Int? = null) {
+        val c = card(strokeColor)
+        c.addView(cardTitle(title, titleColor))
+        c.addView(bodyText(body))
+        parent.addView(c)
+    }
+
+    // 画面内のボタン・入力欄・文字を一括で整える。
+    // 危険な操作は目立つ色（解除=オレンジ、戻す=赤）、
+    // 主要操作は画面の色（一般=緑／管理者=赤）、更新確認は青。
+    private fun styleTree(view: View, admin: Boolean) {
+        when (view) {
+            is Button -> {
+                if (view.tag == "mode") {
+                    // 認証方式セレクタは自前スタイルを維持する
+                } else {
+                val t = view.text.toString()
+                val (bg, fg) = when {
+                    t.contains("制限を一時解除") ->
+                        Color.rgb(230, 81, 0) to Color.WHITE
+                    t.contains("今すぐ制限を戻す") ->
+                        Color.rgb(183, 28, 28) to Color.WHITE
+                    t.contains("ロック解除") || t.contains("保存して開始") ||
+                        t.contains("登録を完了") ->
+                        (if (admin) Color.rgb(183, 28, 28)
+                         else Color.rgb(46, 125, 50)) to Color.WHITE
+                    t.contains("アップデートを確認") ->
+                        Color.rgb(21, 101, 192) to Color.WHITE
+                    else -> Color.WHITE to Color.rgb(33, 33, 33)
+                }
+                val stroke = if (bg == Color.WHITE) Color.rgb(189, 189, 189)
+                             else null
+                view.background = android.graphics.drawable.RippleDrawable(
+                    android.content.res.ColorStateList.valueOf(
+                        Color.argb(60, 0, 0, 0)),
+                    roundedBg(bg, 14, stroke), roundedBg(bg, 14, stroke))
+                view.setTextColor(fg)
+                view.textSize = 17f
+                view.isAllCaps = false
+                view.minHeight = dp(56)
+                view.setPadding(dp(16), dp(12), dp(16), dp(12))
+                (view.layoutParams as? LinearLayout.LayoutParams)?.let {
+                    it.topMargin = maxOf(it.topMargin, dp(10))
+                    it.bottomMargin = maxOf(it.bottomMargin, dp(2))
+                }
+                }
+            }
+            is EditText -> {
+                view.background = roundedBg(Color.WHITE, 14,
+                    Color.rgb(158, 158, 158))
+                view.setPadding(dp(16), dp(14), dp(16), dp(14))
+                if (view.textSize < 20f * resources.displayMetrics.scaledDensity)
+                    view.textSize = 17f
+                view.setTextColor(Color.rgb(33, 33, 33))
+                view.setHintTextColor(Color.rgb(117, 117, 117))
+                (view.layoutParams as? LinearLayout.LayoutParams)?.let {
+                    it.topMargin = maxOf(it.topMargin, dp(8))
+                }
+            }
+            is TextView -> {
+                view.setLineSpacing(0f, 1.25f)
+                if (view.currentTextColor == Color.BLACK ||
+                    view.currentTextColor == -16777216) {
+                    view.setTextColor(Color.rgb(33, 33, 33))
+                }
+                if (view.textSize >= 22f * resources.displayMetrics.scaledDensity)
+                    view.typeface = android.graphics.Typeface.DEFAULT_BOLD
+            }
+        }
+        if (view is android.view.ViewGroup) {
+            for (i in 0 until view.childCount) styleTree(view.getChildAt(i), admin)
+        }
+    }
+
     // ---- 借りる人向け画面（見られるだけ。制限は外せない） ----
     private fun showHome() {
         currentScreen = "home"
         enrolling = false
         FullUnlock.checkExpiry(this)
+        val green = Color.rgb(27, 94, 32)
         val layout = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL; setPadding(48, 48, 48, 48)
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(24), dp(20), dp(24))
         }
         layout.addView(TextView(this).apply {
             text = "貸出端末"
-            textSize = 24f; setPadding(0, 0, 0, 16)
+            textSize = 28f
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            setTextColor(green)
         })
         layout.addView(TextView(this).apply {
-            text = "この端末は管理者により管理されています。\n\n" +
-                "・位置情報が管理者へ送信されます\n" +
-                "・アプリの起動やインストールが制限される場合があります\n" +
-                "・管理者が遠隔で画面ロック・音鳴らし・メッセージ表示を" +
-                "行う場合があります\n\n" +
-                "この画面では現在の状態を確認できます。" +
-                "制限を外したり設定を変えたりはできません。"
-            textSize = 16f; setPadding(0, 0, 0, 24)
+            text = "この端末は管理者により管理されています"
+            textSize = 16f
+            setTextColor(Color.rgb(56, 142, 60))
+            setPadding(0, dp(4), 0, dp(20))
         })
+        if (Failsafe.isActive(this)) {
+            val fsCard = card(Color.rgb(230, 81, 0))
+            fsCard.addView(TextView(this).apply {
+                text = "⚠️ フェイルセーフ中\n" +
+                    "アプリのクラッシュが続いたため、制限を緩めています。" +
+                    "管理者に連絡してください。アップデート確認・一括確認は" +
+                    "この画面からできます。"
+                textSize = 18f
+                typeface = android.graphics.Typeface.DEFAULT_BOLD
+                setTextColor(Color.rgb(230, 81, 0))
+            })
+            layout.addView(fsCard)
+        }
+        addCard(layout, "🛡️ 管理について",
+            "・位置情報が管理者へ送信されます\n" +
+            "・アプリの起動やインストールが制限される場合があります\n" +
+            "・管理者が遠隔で画面ロック・音鳴らし・メッセージ表示を" +
+            "行う場合があります\n\n" +
+            "この画面では現在の状態を確認できます。" +
+            "制限を外したり設定を変えたりはできません。", green)
+        // 現在の制限状態（30秒ごとに更新）
+        val statusCard = card(
+            if (FullUnlock.isActive(this)) Color.rgb(230, 81, 0)
+            else Color.rgb(46, 125, 50))
         val status = TextView(this).apply {
-            text = restrictionStatusText()
-            textSize = 16f; setPadding(0, 0, 0, 24)
+            text = bigStatusText()
+            textSize = 22f
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            setTextColor(if (FullUnlock.isActive(this@MainActivity))
+                Color.rgb(230, 81, 0) else green)
+            setLineSpacing(0f, 1.3f)
         }
         homeStatusView = status
-        layout.addView(status)
+        statusCard.addView(status)
+        layout.addView(statusCard)
+        // 接続状態（色と記号で一目で分かるように）
+        val connCard = card()
+        connCard.addView(cardTitle("📡 接続状態", green))
+        val conn = TextView(this).apply {
+            text = connectionStatusText()
+            textSize = 19f
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            setTextColor(connectionStatusColor())
+        }
+        homeConnView = conn
+        connCard.addView(conn)
+        layout.addView(connCard)
         handler.removeCallbacks(homeTicker)
         handler.postDelayed(homeTicker, 30_000)
         // ブロックされているアプリ一覧
         val blocked = (Prefs.get(this).getStringSet("blocked", emptySet())
             ?: emptySet()).sorted()
-        layout.addView(TextView(this).apply {
-            text = if (blocked.isEmpty()) {
-                "起動が制限されているアプリ: なし"
-            } else {
-                "起動が制限されているアプリ:\n" +
-                    blocked.joinToString("\n") { "・" + appLabel(it) }
-            }
-            textSize = 16f; setPadding(0, 0, 0, 24)
-        })
+        addCard(layout, "🚫 起動が制限されているアプリ",
+            if (blocked.isEmpty()) "なし"
+            else blocked.joinToString("\n") { "・" + appLabel(it) }, green)
         // その他の制限
         val restrictions = activeRestrictionLabels()
-        layout.addView(TextView(this).apply {
-            text = if (restrictions.isEmpty()) {
-                "その他の制限: なし"
-            } else {
-                "その他の制限:\n" + restrictions.joinToString("\n") { "・$it" }
-            }
-            textSize = 16f; setPadding(0, 0, 0, 24)
-        })
+        addCard(layout, "⚙️ その他の制限",
+            if (restrictions.isEmpty()) "なし"
+            else restrictions.joinToString("\n") { "・$it" }, green)
         // 管理者からのメッセージ（直近1件、あれば）
         val msg = Prefs.get(this).getString("admin_message", "") ?: ""
         if (msg.isNotEmpty()) {
@@ -1146,25 +1654,50 @@ class MainActivity : Activity() {
             val atText = if (at > 0) "\n（" + java.text.SimpleDateFormat(
                 "M/d HH:mm", java.util.Locale.JAPAN)
                 .format(java.util.Date(at)) + "）" else ""
-            layout.addView(TextView(this).apply {
-                text = "管理者からのメッセージ:\n$msg$atText"
-                textSize = 16f; setPadding(0, 0, 0, 24)
-            })
+            addCard(layout, "💬 管理者からのメッセージ", msg + atText, green)
         }
-        layout.addView(TextView(this).apply {
-            text = "困ったときは\n" +
-                "端末が使えない・制限で困る場合は、管理者に連絡してください。" +
-                "勝手に初期化したり、管理アプリを消そうとしたりしないでください。"
-            textSize = 16f; setPadding(0, 0, 0, 24)
-        })
+        val lastRemoteAt = Prefs.get(this).getLong("last_remote_op_at", 0L)
+        addCard(layout, "🖱️ 遠隔操作について",
+            "管理者が遠隔で画面操作（タップ・文字入力・画面撮影等）を" +
+            "行う場合があります。操作したときは通知が出ます。" +
+            if (lastRemoteAt > 0) "\n直近の遠隔操作: " +
+                (Prefs.get(this).getString("last_remote_op_action", "") ?: "") +
+                "（" + java.text.SimpleDateFormat("M/d HH:mm",
+                    java.util.Locale.JAPAN)
+                    .format(java.util.Date(lastRemoteAt)) + "）"
+            else "", green)
+        addCard(layout, "🆘 困ったときは",
+            "端末が使えない・制限で困る場合は、管理者に連絡してください。" +
+            "勝手に初期化したり、管理アプリを消そうとしたりしないでください。",
+            green)
         // アップデート確認は借りる人画面にも置く（ロック解除不要）
-        layout.addView(TextView(this).apply {
-            text = "現在のバージョン: v" + AppUpdater.currentVersionName(this@MainActivity) +
-                "（versionCode " + AppUpdater.currentVersionCode(this@MainActivity) + "）"
-            textSize = 15f
+        val updateCard = card()
+        updateCard.addView(cardTitle("🔄 データ・アップデート確認", green))
+        updateCard.addView(bodyText(
+            "現在のバージョン: v" + AppUpdater.currentVersionName(this) +
+            "（versionCode " + AppUpdater.currentVersionCode(this) + "）", 15f))
+        val updateStatus = bodyText("", 15f)
+        // 新しいデータが来ていないか一括確認
+        updateCard.addView(Button(this).apply {
+            text = "🔄 新しいデータを一括確認"
+            setOnClickListener {
+                isEnabled = false
+                updateStatus.text = "確認中…"
+                Thread {
+                    val result = try {
+                        SyncCheck.run(this@MainActivity)
+                    } catch (e: Exception) {
+                        "❌ 一括確認に失敗しました: " +
+                            (e.message ?: e.javaClass.simpleName)
+                    }
+                    runOnUiThread {
+                        updateStatus.text = result
+                        isEnabled = true
+                    }
+                }.start()
+            }
         })
-        val updateStatus = TextView(this).apply { textSize = 15f }
-        layout.addView(Button(this).apply {
+        updateCard.addView(Button(this).apply {
             text = "アップデートを確認"
             setOnClickListener {
                 isEnabled = false
@@ -1183,7 +1716,8 @@ class MainActivity : Activity() {
                 }.start()
             }
         })
-        layout.addView(updateStatus)
+        updateCard.addView(updateStatus)
+        layout.addView(updateCard)
         // 一般（借りる人）画面は緑背景＋下部タブ
         showWithTabs(ScrollView(this).apply { addView(layout) }, admin = false)
     }
@@ -1211,6 +1745,7 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(bg)
         }
+        styleTree(content, admin)
         root.addView(content, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
         root.addView(tabBar(admin))
@@ -1222,20 +1757,23 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             setBackgroundColor(
                 if (admin) Color.rgb(244, 205, 205) else Color.rgb(190, 226, 198))
-            setPadding(16, 12, 16, 12)
+            setPadding(dp(16), dp(12), dp(16), dp(16))
         }
         fun tab(label: String, selected: Boolean, selectedColor: Int,
                 onClick: () -> Unit): Button = Button(this).apply {
             text = label
-            textSize = 17f
+            textSize = 18f
+            isAllCaps = false
+            minHeight = dp(60)
+            background = roundedBg(
+                if (selected) selectedColor else Color.argb(160, 255, 255, 255), 16)
             if (selected) {
-                setBackgroundColor(selectedColor)
                 setTextColor(Color.WHITE)
                 typeface = android.graphics.Typeface.DEFAULT_BOLD
             }
             setOnClickListener { onClick() }
         }
-        bar.addView(tab("一般", !admin, Color.rgb(46, 125, 50)) {
+        bar.addView(tab("👤 一般", !admin, Color.rgb(46, 125, 50)) {
             // 一般タブへ戻るのは自由。管理者認証は切る。
             if (currentScreen != "home") {
                 unlocked = false
@@ -1244,7 +1782,7 @@ class MainActivity : Activity() {
             }
         }, LinearLayout.LayoutParams(0,
             LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        bar.addView(tab("管理者", admin, Color.rgb(183, 28, 28)) {
+        bar.addView(tab("🔐 管理者", admin, Color.rgb(183, 28, 28)) {
             // 管理者タブへ切り替えたらTOTPロック画面を経由する
             if (currentScreen == "home") openAdmin()
         }, LinearLayout.LayoutParams(0,
@@ -1262,33 +1800,117 @@ class MainActivity : Activity() {
 
     private fun screen(title: String, body: String): LinearLayout {
         val layout = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL; setPadding(48, 48, 48, 48)
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(24), dp(20), dp(24))
         }
         layout.addView(TextView(this).apply {
-            text = title; textSize = 22f
-            setPadding(0, 0, 0, 24)
+            text = title; textSize = 26f
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            setTextColor(Color.rgb(183, 28, 28))
+            setPadding(0, 0, 0, dp(16))
         })
-        layout.addView(TextView(this).apply {
-            text = body; textSize = 16f
-            setPadding(0, 0, 0, 24)
-        })
+        val bodyCard = card()
+        bodyCard.addView(bodyText(body))
+        layout.addView(bodyCard)
         // 管理者側（ロック・登録画面）は少し赤色背景＋下部タブ
         showWithTabs(ScrollView(this).apply { addView(layout) }, admin = true)
         return layout
     }
 
     // ---- TOTPロック画面 ----
+    // 「6桁コード」と「パスワード」を選択できる。
+    // 6桁コード欄はTOTPと未使用バックアップコードの両方を受ける。
     private fun showLock() {
         currentScreen = "lock"
         enrolling = false
-        val layout = screen("認証が必要です",
+        val red = Color.rgb(183, 28, 28)
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(24), dp(20), dp(24))
+        }
+        layout.addView(TextView(this).apply {
+            text = "🔐 認証が必要です"
+            textSize = 26f
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            setTextColor(red)
+            setPadding(0, 0, 0, dp(16))
+        })
+        if (Failsafe.isActive(this)) {
+            val fsCard = card(Color.rgb(230, 81, 0))
+            fsCard.addView(TextView(this).apply {
+                text = "⚠️ フェイルセーフ中\n" +
+                    "アプリのクラッシュが続いたため、制限を緩めています。" +
+                    "認証して設定画面から通常モードへ戻せます。"
+                textSize = 17f
+                typeface = android.graphics.Typeface.DEFAULT_BOLD
+                setTextColor(Color.rgb(230, 81, 0))
+            })
+            layout.addView(fsCard)
+        }
+        val guidance = bodyText(
             "設定画面を開くには、認証アプリに表示される6桁のコードを" +
             "入力してください。")
+        val guideCard = card()
+        guideCard.addView(guidance)
+        layout.addView(guideCard)
+        var passwordMode = false
         val field = codeField()
-        val status = TextView(this).apply { textSize = 15f; gravity = Gravity.CENTER }
+        val status = TextView(this).apply {
+            textSize = 15f; gravity = Gravity.CENTER
+            setTextColor(Color.rgb(183, 28, 28))
+        }
         val button = Button(this).apply { text = "ロック解除" }
+        val codeTab = Button(this).apply { text = "6桁コード"; tag = "mode" }
+        val passTab = Button(this).apply {
+            text = "パスワード"; tag = "mode"
+            isEnabled = AdminPassword.isSet(this@MainActivity)
+            if (!isEnabled) alpha = 0.4f
+        }
+        fun setMode(pw: Boolean) {
+            passwordMode = pw
+            guidance.text = if (pw)
+                "設定画面を開くには、管理者が設定したパスワードを" +
+                "入力してください。"
+            else
+                "設定画面を開くには、認証アプリに表示される6桁のコードを" +
+                "入力してください。"
+            field.text.clear()
+            field.hint = if (pw) "パスワード" else "6桁コード"
+            field.inputType = if (pw)
+                InputType.TYPE_CLASS_TEXT or
+                    InputType.TYPE_TEXT_VARIATION_PASSWORD
+            else InputType.TYPE_CLASS_NUMBER
+            field.filters = if (pw) emptyArray()
+                else arrayOf(InputFilter.LengthFilter(6))
+            for ((tab, selected) in listOf(codeTab to !pw, passTab to pw)) {
+                tab.background = roundedBg(
+                    if (selected) red else Color.WHITE, 14,
+                    if (selected) null else Color.rgb(189, 189, 189))
+                tab.setTextColor(if (selected) Color.WHITE
+                    else Color.rgb(33, 33, 33))
+                tab.textSize = 17f
+                tab.isAllCaps = false
+                tab.minHeight = dp(56)
+            }
+        }
+        codeTab.setOnClickListener { setMode(false) }
+        passTab.setOnClickListener { setMode(true) }
+        val selector = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        selector.addView(codeTab, LinearLayout.LayoutParams(0,
+            LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            rightMargin = dp(8)
+        })
+        selector.addView(passTab, LinearLayout.LayoutParams(0,
+            LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        layout.addView(selector)
         button.setOnClickListener {
-            if (TotpGate.tryUnlock(this, field.text.toString())) {
+            val ok = if (passwordMode)
+                TotpGate.tryUnlockPassword(this, field.text.toString())
+            else
+                TotpGate.tryUnlock(this, field.text.toString())
+            if (ok) {
                 unlocked = true
                 showSettings()
             } else {
@@ -1303,36 +1925,16 @@ class MainActivity : Activity() {
         layout.addView(field)
         layout.addView(button)
         layout.addView(status)
-        // アップデート確認だけはロック解除なしで使える（設定画面本体はTOTP必須のまま）。
-        // 既存の自動アップデート機構をそのまま使い、結果はこの画面に表示する。
         layout.addView(TextView(this).apply {
-            text = "\n現在のバージョン: v" + AppUpdater.currentVersionName(this@MainActivity) +
-                "（versionCode " + AppUpdater.currentVersionCode(this@MainActivity) + "）"
-            textSize = 15f; gravity = Gravity.CENTER
+            text = "\n現在のバージョン: v" +
+                AppUpdater.currentVersionName(this@MainActivity) +
+                "（versionCode " +
+                AppUpdater.currentVersionCode(this@MainActivity) + "）"
+            textSize = 14f; gravity = Gravity.CENTER
+            setTextColor(Color.rgb(117, 117, 117))
         })
-        val updateStatus = TextView(this).apply {
-            textSize = 15f; gravity = Gravity.CENTER
-        }
-        layout.addView(Button(this).apply {
-            text = "アップデートを確認"
-            setOnClickListener {
-                isEnabled = false
-                updateStatus.text = "確認中…"
-                Thread {
-                    val msg = try {
-                        AppUpdater.checkAndInstall(this@MainActivity)
-                    } catch (e: Exception) {
-                        Log.w("RedmiMDM", "lock-screen update check failed", e)
-                        "確認に失敗しました: " + (e.message ?: e.javaClass.simpleName)
-                    }
-                    runOnUiThread {
-                        updateStatus.text = msg
-                        isEnabled = true
-                    }
-                }.start()
-            }
-        })
-        layout.addView(updateStatus)
+        setMode(false)
+        showWithTabs(ScrollView(this).apply { addView(layout) }, admin = true)
         updateCooldownUi(button, status)
     }
 
@@ -1402,7 +2004,8 @@ class MainActivity : Activity() {
                     enrolling = false
                     Toast.makeText(this@MainActivity,
                         "TOTPロックを有効化しました", Toast.LENGTH_SHORT).show()
-                    showSettings()
+                    // バックアップコードを発行してその場で控えさせる
+                    showBackupCodes(BackupCodes.generate(this@MainActivity))
                 } else {
                     field.text.clear()
                     Toast.makeText(this@MainActivity,
@@ -1431,90 +2034,180 @@ class MainActivity : Activity() {
         currentScreen = "settings"
         enrolling = false
         FullUnlock.checkExpiry(this)
+        val red = Color.rgb(183, 28, 28)
         val layout = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL; setPadding(48, 48, 48, 48)
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(24), dp(20), dp(24))
         }
-        val isOwner = dpm(this).isDeviceOwnerApp(packageName)
         layout.addView(TextView(this).apply {
-            text = "貸出管理\n\nこの端末は貸出管理下にあります。\n" +
-                "・位置情報が管理サーバーへ送信されます\n" +
-                "・アプリの起動／インストールが制限される場合があります\n" +
-                "・遠隔でロックされる場合があります\n\n" +
-                "デバイスオーナー: " + if (isOwner) "有効" else "無効（adbで設定が必要）"
-            textSize = 16f
+            text = "貸出管理（管理者）"
+            textSize = 26f
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            setTextColor(red)
+            setPadding(0, 0, 0, dp(20))
         })
-        val serverField = EditText(this).apply {
-            hint = "サーバーURL 例 http://192.168.1.10:8765"
-            setText(Prefs.server(this@MainActivity))
-        }
-        val tokenField = EditText(this).apply {
-            hint = "端末トークン"
-            setText(Prefs.token(this@MainActivity))
-        }
-        layout.addView(serverField); layout.addView(tokenField)
-        layout.addView(Button(this).apply {
-            text = "保存して開始"
+        // 状態を色と記号で一目で分かるように表示
+        val pillCard = card()
+        pillCard.addView(TextView(this).apply {
+            text = bigStatusText()
+            textSize = 20f
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            setTextColor(if (FullUnlock.isActive(this@MainActivity))
+                Color.rgb(230, 81, 0) else Color.rgb(27, 94, 32))
+            setLineSpacing(0f, 1.3f)
+        })
+        pillCard.addView(TextView(this).apply {
+            text = connectionStatusText() + "\n" +
+                if (TotpGate.isEnabled(this@MainActivity))
+                    "🔑 TOTPロック有効" else "⚠️ TOTP未登録"
+            textSize = 17f
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            setTextColor(connectionStatusColor())
+            setPadding(0, dp(8), 0, 0)
+        })
+        layout.addView(pillCard)
+        val isOwner = dpm(this).isDeviceOwnerApp(packageName)
+        addCard(layout, "📱 この端末について",
+            "この端末は貸出管理下にあります。\n" +
+            "・位置情報が管理サーバーへ送信されます\n" +
+            "・アプリの起動／インストールが制限される場合があります\n" +
+            "・遠隔でロックされる場合があります\n\n" +
+            "デバイスオーナー: " + if (isOwner) "有効" else "無効（adbで設定が必要）",
+            red)
+        // 接続設定（変更は別画面で打ち直す）
+        val connCard = card()
+        connCard.addView(cardTitle("📡 接続設定", red))
+        val curServer = Prefs.server(this)
+        val curToken = Prefs.token(this)
+        connCard.addView(bodyText(
+            "サーバーURL: " + curServer.ifEmpty { "（未設定）" } + "\n" +
+            "サービストークン: " +
+            if (curToken.isEmpty()) "（未設定）"
+            else "••••••••（末尾 " + curToken.takeLast(4) + "）"))
+        connCard.addView(Button(this).apply {
+            text = "IPとサービストークンを変更"
             setOnClickListener {
-                Prefs.get(this@MainActivity).edit()
-                    .putString("server", serverField.text.toString().trim().trimEnd('/'))
-                    .putString("token", tokenField.text.toString().trim()).apply()
-                startForegroundService(Intent(this@MainActivity, MdmService::class.java))
-                Toast.makeText(this@MainActivity, "開始しました", Toast.LENGTH_SHORT).show()
-                // 初回設定の保存後はTOTP登録へ誘導する
-                if (!TotpGate.isEnabled(this@MainActivity) &&
-                    Prefs.server(this@MainActivity).isNotEmpty()) {
-                    showEnroll()
+                // 管理者側（TOTP解除後）のみ。初回セットアップ時だけ例外。
+                if (unlocked || Prefs.server(this@MainActivity).isEmpty()) {
+                    showConnectionEdit()
+                } else {
+                    Toast.makeText(this@MainActivity,
+                        "管理者認証が必要です", Toast.LENGTH_SHORT).show()
                 }
             }
         })
-        layout.addView(TextView(this).apply {
-            text = "\n現在のバージョン: v" + AppUpdater.currentVersionName(this@MainActivity) +
-                "（versionCode " + AppUpdater.currentVersionCode(this@MainActivity) + "）"
-            textSize = 16f
-        })
-        val updateStatus = TextView(this).apply { textSize = 15f }
-        layout.addView(Button(this).apply {
-            text = "アップデートを確認"
+        layout.addView(connCard)
+        // 一括確認（アップデート確認ボタンは一般画面側にあるため置かない）
+        val updateCard = card()
+        updateCard.addView(cardTitle("🔄 データ・アップデート確認", red))
+        updateCard.addView(bodyText(
+            "現在のバージョン: v" + AppUpdater.currentVersionName(this) +
+            "（versionCode " + AppUpdater.currentVersionCode(this) + "）\n" +
+            "サーバー接続・新しいコマンド・ポリシー・状態送信・" +
+            "アプリ更新をまとめて確認します。" +
+            "アプリの更新自体は一般画面の「アップデートを確認」から行えます。"))
+        val updateStatus = bodyText("", 15f)
+        updateCard.addView(Button(this).apply {
+            text = "🔄 新しいデータを一括確認"
             setOnClickListener {
                 isEnabled = false
                 updateStatus.text = "確認中…"
                 Thread {
-                    val msg = try {
-                        AppUpdater.checkAndInstall(this@MainActivity)
+                    val result = try {
+                        SyncCheck.run(this@MainActivity)
                     } catch (e: Exception) {
-                        Log.w("RedmiMDM", "manual update check failed", e)
-                        "確認に失敗しました（通信環境を確認してください）"
+                        "❌ 一括確認に失敗しました: " +
+                            (e.message ?: e.javaClass.simpleName)
                     }
                     runOnUiThread {
-                        updateStatus.text = msg
+                        updateStatus.text = result
                         isEnabled = true
-                        Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
                     }
                 }.start()
             }
         })
-        layout.addView(updateStatus)
-        layout.addView(TextView(this).apply {
-            text = "\n設定画面のTOTPロック: " +
-                if (TotpGate.isEnabled(this@MainActivity)) "有効" else "未登録"
-            textSize = 16f
-        })
-        layout.addView(Button(this).apply {
+        updateCard.addView(updateStatus)
+        layout.addView(updateCard)
+        // TOTPロック
+        val totpCard = card()
+        totpCard.addView(cardTitle("🔑 設定画面のTOTPロック", red))
+        totpCard.addView(bodyText(
+            "状態: " + if (TotpGate.isEnabled(this)) "有効" else "未登録"))
+        totpCard.addView(Button(this).apply {
             text = if (TotpGate.isEnabled(this@MainActivity))
                 "TOTPを再登録（新しい秘密鍵に変更）" else "TOTPを登録する"
             setOnClickListener {
                 showEnroll(regenerate = TotpGate.isEnabled(this@MainActivity))
             }
         })
+        layout.addView(totpCard)
+        // バックアップコード（残り個数・再発行）
+        if (unlocked) {
+            val backupCard = card()
+            backupCard.addView(cardTitle("🔑 バックアップコード", red))
+            backupCard.addView(bodyText(
+                "残り: " + BackupCodes.remaining(this) + "個\n" +
+                "認証アプリが使えないときに、6桁コード欄へ入力すると" +
+                "入れる使い捨てコードです。再発行すると旧コードは" +
+                "全て無効になります。"))
+            backupCard.addView(Button(this).apply {
+                text = if (BackupCodes.remaining(this@MainActivity) > 0)
+                    "バックアップコードを再発行" else "バックアップコードを発行"
+                setOnClickListener {
+                    AlertDialog.Builder(this@MainActivity)
+                        .setTitle("バックアップコードを発行")
+                        .setMessage("新しいコードを10個発行します。" +
+                            "旧コードは全て無効になります。")
+                        .setNegativeButton("キャンセル", null)
+                        .setPositiveButton("発行する") { _, _ ->
+                            showBackupCodes(
+                                BackupCodes.generate(this@MainActivity))
+                        }
+                        .show()
+                }
+            })
+            layout.addView(backupCard)
+        }
+        // フェイルセーフ（クラッシュ多発時）
+        if (Failsafe.isActive(this)) {
+            val fsCard = card(Color.rgb(230, 81, 0))
+            fsCard.addView(cardTitle("⚠️ フェイルセーフ中",
+                Color.rgb(230, 81, 0)))
+            fsCard.addView(bodyText(
+                "アプリのクラッシュが続いたため、制限を緩めています。\n" +
+                "クラッシュ回数: " + Failsafe.crashCount(this) + "回"))
+            if (unlocked) {
+                fsCard.addView(Button(this).apply {
+                    text = "フェイルセーフを解除して通常モードへ"
+                    setOnClickListener {
+                        AlertDialog.Builder(this@MainActivity)
+                            .setTitle("通常モードへ戻しますか？")
+                            .setMessage("制限を再適用します。クラッシュの" +
+                                "原因が直っていないと、またフェイルセーフに" +
+                                "入る場合があります。")
+                            .setNegativeButton("キャンセル", null)
+                            .setPositiveButton("通常モードへ戻す") { _, _ ->
+                                Failsafe.exit(this@MainActivity)
+                                Toast.makeText(this@MainActivity,
+                                    "通常モードへ戻しました",
+                                    Toast.LENGTH_SHORT).show()
+                                showSettings()
+                            }
+                            .show()
+                    }
+                })
+            }
+            layout.addView(fsCard)
+        }
         // 緊急用の一時完全制限解除（TOTP解除後のみ）。
         // ネットワーク不具合等で端末がまともに使えなくなったとき用。
         if (unlocked) {
-            layout.addView(TextView(this).apply {
-                text = "\n制限の一時解除（緊急用）\n" + restrictionStatusText()
-                textSize = 16f
-            })
+            val emergencyCard = card(Color.rgb(230, 81, 0))
+            emergencyCard.addView(cardTitle("🆘 制限の一時解除（緊急用）",
+                Color.rgb(230, 81, 0)))
+            emergencyCard.addView(bodyText(restrictionStatusText()))
             if (FullUnlock.isActive(this)) {
-                layout.addView(Button(this).apply {
+                emergencyCard.addView(Button(this).apply {
                     text = "今すぐ制限を戻す"
                     setOnClickListener {
                         AlertDialog.Builder(this@MainActivity)
@@ -1532,7 +2225,7 @@ class MainActivity : Activity() {
                     }
                 })
             } else {
-                layout.addView(Button(this).apply {
+                emergencyCard.addView(Button(this).apply {
                     text = "制限を一時解除"
                     setOnClickListener {
                         val choices = arrayOf("30分", "1時間", "3時間")
@@ -1557,6 +2250,7 @@ class MainActivity : Activity() {
                     }
                 })
             }
+            layout.addView(emergencyCard)
         }
         // 管理者画面の自動ロック時間（既定2分、操作でタイマーリセット、
         // バックグラウンドへ回したら即ロック）
@@ -1570,12 +2264,12 @@ class MainActivity : Activity() {
                 else -> "${sec}秒"
             }
         }
-        layout.addView(TextView(this).apply {
-            text = "\n管理者画面の自動ロック: " + autoLockLabel(autoLockSec()) +
-                "\n（操作がないと自動でロックし、アプリを離れると即ロックします）"
-            textSize = 16f
-        })
-        layout.addView(Button(this).apply {
+        val autoLockCard = card()
+        autoLockCard.addView(cardTitle("⏱️ 管理者画面の自動ロック", red))
+        autoLockCard.addView(bodyText(
+            "現在: " + autoLockLabel(autoLockSec()) +
+            "\n操作がないと自動でロックし、アプリを離れると即ロックします。"))
+        autoLockCard.addView(Button(this).apply {
             text = "自動ロック時間を変更"
             setOnClickListener {
                 val choices = arrayOf("30秒", "1分", "2分", "5分", "無効")
@@ -1594,14 +2288,648 @@ class MainActivity : Activity() {
                     .show()
             }
         })
+        layout.addView(autoLockCard)
         // 管理者側（設定画面）は少し赤色背景＋下部タブ
         showWithTabs(ScrollView(this).apply { addView(layout) }, admin = true)
         scheduleAutoLock()
+    }
+// ---- バックアップコード表示画面（発行直後のみ平文を表示） ----
+    private fun showBackupCodes(codes: List<String>) {
+        currentScreen = "backupcodes"
+        enrolling = false
+        val red = Color.rgb(183, 28, 28)
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(24), dp(20), dp(24))
+        }
+        layout.addView(TextView(this).apply {
+            text = "🔑 バックアップコード"
+            textSize = 26f
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            setTextColor(red)
+            setPadding(0, 0, 0, dp(16))
+        })
+        addCard(layout, "⚠️ 必ず控えてください",
+            "認証アプリが使えないとき（認証アプリ側の端末が完全放電・故障等）に、" +
+            "6桁コード欄へ入力すると管理者画面へ入れます。\n" +
+            "・各コードは1回だけ使えます（使ったら無効化）\n" +
+            "・この画面を閉じると二度と表示されません\n" +
+            "・紙に書く等して、端末とは別の場所に保管してください", red)
+        val codesCard = card()
+        codesCard.addView(TextView(this).apply {
+            text = codes.joinToString("\n")
+            textSize = 28f
+            typeface = android.graphics.Typeface.MONOSPACE
+            gravity = Gravity.CENTER
+            setTextIsSelectable(true)
+            setTextColor(Color.rgb(33, 33, 33))
+            setLineSpacing(0f, 1.4f)
+        })
+        layout.addView(codesCard)
+        layout.addView(Button(this).apply {
+            text = "コードをコピー"
+            setOnClickListener {
+                copyToClipboard("backup-codes", codes.joinToString("\n"))
+            }
+        })
+        layout.addView(Button(this).apply {
+            text = "控えました（設定画面へ）"
+            setOnClickListener { showSettings() }
+        })
+        showWithTabs(ScrollView(this).apply { addView(layout) }, admin = true)
+        scheduleAutoLock()
+    }
+
+    // ---- IPとサービストークンの変更画面（管理者側のみ） ----
+    private fun showConnectionEdit() {
+        currentScreen = "connedit"
+        enrolling = false
+        val red = Color.rgb(183, 28, 28)
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(24), dp(20), dp(24))
+        }
+        layout.addView(TextView(this).apply {
+            text = "📡 IPとサービストークンを変更"
+            textSize = 24f
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            setTextColor(red)
+            setPadding(0, 0, 0, dp(16))
+        })
+        val curServer = Prefs.server(this)
+        val curToken = Prefs.token(this)
+        addCard(layout, "現在の設定",
+            "サーバーURL: " + curServer.ifEmpty { "（未設定）" } + "\n" +
+            "サービストークン: " +
+            if (curToken.isEmpty()) "（未設定）"
+            else "••••••••（末尾 " + curToken.takeLast(4) + "）", red)
+        val editCard = card()
+        editCard.addView(cardTitle("新しい設定を入力", red))
+        editCard.addView(bodyText("サーバーURL（例 http://192.168.1.10:8765）"))
+        val serverField = EditText(this).apply {
+            hint = "http://IPアドレス:ポート"
+            setText(curServer)
+            inputType = InputType.TYPE_CLASS_TEXT or
+                InputType.TYPE_TEXT_VARIATION_URI
+        }
+        editCard.addView(serverField)
+        editCard.addView(bodyText("サービストークン"))
+        val tokenField = EditText(this).apply {
+            hint = "サービストークン"
+            setText(curToken)
+            inputType = InputType.TYPE_CLASS_TEXT or
+                InputType.TYPE_TEXT_VARIATION_PASSWORD
+        }
+        editCard.addView(tokenField)
+        val result = TextView(this).apply {
+            textSize = 18f
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            setPadding(0, dp(12), 0, 0)
+        }
+        val continueButton = Button(this).apply {
+            text = "TOTP登録へ進む"
+            visibility = View.GONE
+            setOnClickListener { showEnroll() }
+        }
+        editCard.addView(Button(this).apply {
+            text = "保存して接続確認"
+            setOnClickListener {
+                val url = serverField.text.toString().trim().trimEnd('/')
+                val token = tokenField.text.toString().trim()
+                val urlOk = Regex(
+                    "^https?://[A-Za-z0-9._-]+(:[0-9]{1,5})?(/[^\\s]*)?$")
+                    .matches(url)
+                when {
+                    url.isEmpty() || token.isEmpty() -> {
+                        result.text = "⚠️ URLとトークンの両方を入力してください"
+                        result.setTextColor(Color.rgb(230, 81, 0))
+                    }
+                    !urlOk -> {
+                        result.text = "⚠️ URLの形式が正しくありません" +
+                            "（例 http://192.168.1.10:8765）"
+                        result.setTextColor(Color.rgb(230, 81, 0))
+                    }
+                    else -> {
+                        Prefs.get(this@MainActivity).edit()
+                            .putString("server", url)
+                            .putString("token", token).apply()
+                        startForegroundService(
+                            Intent(this@MainActivity, MdmService::class.java))
+                        isEnabled = false
+                        result.text = "保存しました。接続確認中…"
+                        result.setTextColor(Color.rgb(33, 33, 33))
+                        Thread {
+                            val (ok, msg) = checkConnection(url, token)
+                            runOnUiThread {
+                                result.text = msg
+                                result.setTextColor(
+                                    if (ok) Color.rgb(27, 94, 32)
+                                    else Color.rgb(183, 28, 28))
+                                isEnabled = true
+                                // 初回設定の保存後はTOTP登録へ誘導する
+                                if (!TotpGate.isEnabled(this@MainActivity)) {
+                                    continueButton.visibility = View.VISIBLE
+                                }
+                            }
+                        }.start()
+                    }
+                }
+            }
+        })
+        editCard.addView(result)
+        editCard.addView(continueButton)
+        layout.addView(editCard)
+        layout.addView(Button(this).apply {
+            text = "戻る"
+            setOnClickListener { showSettings() }
+        })
+        showWithTabs(ScrollView(this).apply { addView(layout) }, admin = true)
+        scheduleAutoLock()
+    }
+
+    // 保存先サーバーへ実際にポーリングして接続確認する。
+    private fun checkConnection(url: String, token: String): Pair<Boolean, String> {
+        return try {
+            val conn = URL(url + "/api/device/poll").openConnection()
+                as HttpURLConnection
+            conn.requestMethod = "GET"
+            conn.connectTimeout = 10_000; conn.readTimeout = 10_000
+            conn.setRequestProperty("Authorization", "Bearer " + token)
+            val code = conn.responseCode
+            when (code) {
+                200 -> {
+                    Prefs.get(this).edit()
+                        .putLong("last_poll_ok_at", System.currentTimeMillis())
+                        .apply()
+                    true to "✅ 接続OK（サーバーと通信できました）"
+                }
+                401, 403 -> false to
+                    "❌ 接続NG（トークンが違うようです: HTTP $code）"
+                else -> false to "❌ 接続NG（HTTP $code）"
+            }
+        } catch (e: Exception) {
+            false to "❌ 接続NG（" + (e.message ?: e.javaClass.simpleName) +
+                "）。IP・ポート・ネットワークを確認してください"
+        }
+    }
+
+}
+
+fun deviceHttp(c: Context, method: String, path: String, body: JSONObject?): JSONObject? {
+    val base = Prefs.server(c); if (base.isEmpty()) return null
+    val conn = URL(base + path).openConnection() as HttpURLConnection
+    conn.requestMethod = method
+    conn.connectTimeout = 15_000; conn.readTimeout = 15_000
+    conn.setRequestProperty("Authorization", "Bearer " + Prefs.token(c))
+    if (body != null) {
+        conn.doOutput = true
+        conn.setRequestProperty("Content-Type", "application/json")
+        OutputStreamWriter(conn.outputStream).use { it.write(body.toString()) }
+    }
+    val text = conn.inputStream.bufferedReader().readText()
+    return if (text.isBlank()) JSONObject() else JSONObject(text)
+}
+
+fun ringDevice(c: Context) {
+    Thread {
+        try {
+            val am = c.getSystemService(AudioManager::class.java)
+            val prev = am.getStreamVolume(AudioManager.STREAM_ALARM)
+            am.setStreamVolume(AudioManager.STREAM_ALARM,
+                am.getStreamMaxVolume(AudioManager.STREAM_ALARM), 0)
+            val tg = android.media.ToneGenerator(
+                AudioManager.STREAM_ALARM, 100)
+            repeat(10) {
+                tg.startTone(android.media.ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD, 800)
+                Thread.sleep(1000)
+            }
+            tg.release()
+            am.setStreamVolume(AudioManager.STREAM_ALARM, prev, 0)
+        } catch (e: Exception) { Log.w("RedmiMDM", "ring failed", e) }
+    }.start()
+}
+
+fun showAdminMessage(c: Context, text: String) {
+    // 借りる人向け画面でも見られるよう直近メッセージを保存する
+    try {
+        Prefs.get(c).edit()
+            .putString("admin_message", text)
+            .putLong("admin_message_at", System.currentTimeMillis())
+            .apply()
+    } catch (e: Exception) { }
+    try {
+        val nm = c.getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(NotificationChannel(
+            "msg", "管理者メッセージ", NotificationManager.IMPORTANCE_HIGH))
+        nm.notify(2, Notification.Builder(c, "msg")
+            .setContentTitle("管理者からのメッセージ")
+            .setContentText(text)
+            .setStyle(Notification.BigTextStyle().bigText(text))
+            .setSmallIcon(android.R.drawable.ic_dialog_info).build())
+        c.startActivity(Intent(c, MessageActivity::class.java)
+            .putExtra("text", text)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    } catch (e: Exception) { Log.w("RedmiMDM", "message failed", e) }
+}
+
+fun currentLocation(c: Context): Location? {
+    if (c.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
+        != PackageManager.PERMISSION_GRANTED) return null
+    val lm = c.getSystemService(LocationManager::class.java)
+    var best: Location? = null
+    for (provider in listOf(LocationManager.GPS_PROVIDER,
+                            LocationManager.NETWORK_PROVIDER)) {
+        try {
+            val loc = lm.getLastKnownLocation(provider)
+            if (loc != null && (best == null || loc.time > best!!.time)) best = loc
+        } catch (e: Exception) { }
+    }
+    // 古い場合は単発取得を試みる（電池配慮で最大20秒）
+    if (best == null || System.currentTimeMillis() - best.time > 120_000) {
+        try {
+            val latch = java.util.concurrent.CountDownLatch(1)
+            var fresh: Location? = null
+            val listener = object : android.location.LocationListener {
+                override fun onLocationChanged(l: Location) { fresh = l; latch.countDown() }
+                @Deprecated("deprecated") override fun onStatusChanged(p: String?, s: Int, e: Bundle?) {}
+                override fun onProviderEnabled(p: String) {}
+                override fun onProviderDisabled(p: String) { latch.countDown() }
+            }
+            Handler(c.mainLooper).post {
+                try {
+                    lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 0L, 0f, listener)
+                } catch (e: Exception) { latch.countDown() }
+            }
+            latch.await(20, java.util.concurrent.TimeUnit.SECONDS)
+            Handler(c.mainLooper).post { try { lm.removeUpdates(listener) } catch (e: Exception) {} }
+            if (fresh != null) best = fresh
+        } catch (e: Exception) { }
+    }
+    return best
+}
+
+fun sendStatusReport(c: Context, loc: Location?) {
+    val body = JSONObject()
+    body.put("device_owner", dpm(c).isDeviceOwnerApp(c.packageName))
+    body.put("model", Build.MODEL)
+    body.put("android_version", Build.VERSION.RELEASE)
+    body.put("security_patch", Build.VERSION.SECURITY_PATCH ?: "")
+    body.put("app_version_code", AppUpdater.currentVersionCode(c))
+    body.put("accessibility_running", BlockAccessibilityService.running)
+    // TOTPロックの有効/無効だけ報告する（秘密鍵は絶対に送らない）
+    body.put("totp_enabled", TotpGate.isEnabled(c))
+    // Android設定アプリのTOTP保護が実際に効いているか
+    // （ポリシーONかつTOTP登録済み）
+    body.put("settings_totp_protected", settingsTotpProtected(c))
+    // 接続診断用: アップデート確認結果と直近エラー
+    val prefs = Prefs.get(c)
+    body.put("update_check_result",
+        prefs.getString("update_check_result", "") ?: "")
+    body.put("update_check_at", prefs.getLong("update_check_at", 0L))
+    body.put("last_error", prefs.getString("last_error", "") ?: "")
+    body.put("last_error_at", prefs.getLong("last_error_at", 0L))
+    // ブロック画面の一時解除（直近1件）の記録
+    body.put("temp_unlock_pkg", prefs.getString("temp_unlock_pkg", "") ?: "")
+    body.put("temp_unlock_at", prefs.getLong("temp_unlock_at", 0L))
+    body.put("temp_unlock_until", prefs.getLong("temp_unlock_until", 0L))
+    // 緊急用の一時完全制限解除の状態
+    body.put("full_unlock_active", FullUnlock.isActive(c))
+    body.put("full_unlock_until", FullUnlock.until(c))
+    body.put("full_unlock_started_at",
+        prefs.getLong("full_unlock_started_at", 0L))
+    body.put("full_unlock_source",
+        prefs.getString("full_unlock_source", "") ?: "")
+    // バックアップコード（コード自体は送らない。使用事実と残り個数のみ）
+    body.put("backup_codes_remaining", BackupCodes.remaining(c))
+    body.put("backup_code_used_at", prefs.getLong("backup_code_used_at", 0L))
+    // ブロック画面無効化・設定ガードの記録
+    body.put("accessibility_disabled_at",
+        prefs.getLong("accessibility_disabled_at", 0L))
+    body.put("accessibility_disabled_count",
+        prefs.getInt("accessibility_disabled_count", 0))
+    body.put("settings_guard_blocked_at",
+        prefs.getLong("settings_guard_blocked_at", 0L))
+    body.put("settings_guard_blocked_count",
+        prefs.getInt("settings_guard_blocked_count", 0))
+    // フェイルセーフ・クラッシュ記録
+    body.put("failsafe_active", Failsafe.isActive(c))
+    body.put("failsafe_since", prefs.getLong("failsafe_since", 0L))
+    body.put("crash_count", Failsafe.crashCount(c))
+    body.put("last_crash_at", prefs.getLong("last_crash_at", 0L))
+    body.put("last_crash_summary",
+        prefs.getString("last_crash_summary", "") ?: "")
+    body.put("last_remote_op_at", prefs.getLong("last_remote_op_at", 0L))
+    body.put("last_remote_op_action",
+        prefs.getString("last_remote_op_action", "") ?: "")
+    // アプリ強制インストール／アンインストールの直近結果
+    body.put("install_result_pkg", prefs.getString("install_result_pkg", "") ?: "")
+    body.put("install_result", prefs.getString("install_result", "") ?: "")
+    body.put("install_result_version",
+        prefs.getString("install_result_version", "") ?: "")
+    body.put("install_result_at", prefs.getLong("install_result_at", 0L))
+    body.put("blocked_packages", JSONArray(
+        (Prefs.get(c).getStringSet("blocked", emptySet()) ?: emptySet())
+            .toList()))
+    try {
+        val stat = android.os.StatFs(android.os.Environment
+            .getDataDirectory().absolutePath)
+        body.put("storage_free_gb",
+            stat.availableBytes / 1024 / 1024 / 1024)
+        body.put("storage_total_gb",
+            stat.totalBytes / 1024 / 1024 / 1024)
+    } catch (e: Exception) { }
+    try {
+        val bm2 = c.getSystemService(BatteryManager::class.java)
+        body.put("charging", bm2.isCharging)
+    } catch (e: Exception) { }
+    val bm = c.getSystemService(BatteryManager::class.java)
+    body.put("battery", bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY))
+    if (loc != null) {
+        body.put("lat", loc.latitude); body.put("lon", loc.longitude)
+        body.put("accuracy", loc.accuracy.toDouble()); body.put("loc_time", loc.time)
+    }
+    // インストール済みアプリ一覧（制限対象を選ぶため）
+    try {
+        val apps = JSONArray()
+        for (app in c.packageManager.getInstalledApplications(0)) {
+            if (app.flags and android.content.pm.ApplicationInfo.FLAG_SYSTEM == 0) {
+                apps.put(JSONObject().put("pkg", app.packageName)
+                    .put("label", c.packageManager.getApplicationLabel(app).toString()))
+            }
+        }
+        body.put("apps", apps)
+    } catch (e: Exception) { }
+    deviceHttp(c, "POST", "/api/device/report", body)
+}
+
+// 遠隔操作（v0.5.3以降）。管理画面からpoll経由でコマンドを受け、
+// AccessibilityServiceのdispatchGesture／グローバルアクション／
+// takeScreenshotで実行する。隠し操作にはせず、実行のたびに通知を出し、
+// 借りる人画面にも直近の遠隔操作を表示する。
+// 一時完全制限解除・フェイルセーフ中でも復旧用に使える。
+object RemoteControl {
+    @Volatile var service: BlockAccessibilityService? = null
+
+    private fun record(c: Context, action: String) {
+        Prefs.get(c).edit()
+            .putLong("last_remote_op_at", System.currentTimeMillis())
+            .putString("last_remote_op_action", action)
+            .apply()
+        try {
+            val nm = c.getSystemService(NotificationManager::class.java)
+            nm.createNotificationChannel(NotificationChannel(
+                "remote", "遠隔操作", NotificationManager.IMPORTANCE_DEFAULT))
+            nm.notify(3, Notification.Builder(c, "remote")
+                .setContentTitle("管理者が遠隔操作しました")
+                .setContentText(action)
+                .setSmallIcon(android.R.drawable.ic_dialog_info).build())
+        } catch (e: Exception) { }
+        Log.i("RedmiMDM", "remote op: $action")
+    }
+
+    // 座標は0〜1000の正規化座標で受け取る（画面サイズ差を吸収）。
+    private fun gesture(c: Context, points: List<Pair<Int, Int>>,
+                        durationMs: Long): Boolean {
+        val svc = service ?: return false
+        val dm = c.resources.displayMetrics
+        val path = android.graphics.Path()
+        points.forEachIndexed { i, (nx, ny) ->
+            val x = nx.coerceIn(0, 1000) / 1000f * dm.widthPixels
+            val y = ny.coerceIn(0, 1000) / 1000f * dm.heightPixels
+            if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+        }
+        val stroke = android.accessibilityservice.GestureDescription
+            .StrokeDescription(path, 0, durationMs)
+        val gesture = android.accessibilityservice.GestureDescription
+            .Builder().addStroke(stroke).build()
+        return svc.dispatchGesture(gesture, null, null)
+    }
+
+    fun handle(c: Context, cmd: String, text: String) {
+        val svc = service
+        when (cmd) {
+            "remote_tap" -> {
+                val p = text.split(",").mapNotNull { it.trim().toIntOrNull() }
+                if (p.size == 2 && gesture(c, listOf(p[0] to p[1]), 80))
+                    record(c, "タップ (${p[0]}, ${p[1]})")
+            }
+            "remote_swipe" -> {
+                val p = text.split(",").mapNotNull { it.trim().toIntOrNull() }
+                if (p.size == 4 &&
+                    gesture(c, listOf(p[0] to p[1], p[2] to p[3]), 300))
+                    record(c, "スワイプ")
+            }
+            "remote_key" -> {
+                val action = when (text) {
+                    "back" -> AccessibilityService.GLOBAL_ACTION_BACK
+                    "home" -> AccessibilityService.GLOBAL_ACTION_HOME
+                    "recents" -> AccessibilityService.GLOBAL_ACTION_RECENTS
+                    "power" -> AccessibilityService.GLOBAL_ACTION_POWER_DIALOG
+                    else -> -1
+                }
+                if (action >= 0 && svc?.performGlobalAction(action) == true)
+                    record(c, "キー: $text")
+            }
+            "remote_text" -> {
+                if (inputText(c, text)) record(c, "文字入力")
+            }
+            "remote_launch" -> {
+                try {
+                    val intent = c.packageManager
+                        .getLaunchIntentForPackage(text.trim())
+                    if (intent != null) {
+                        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        c.startActivity(intent)
+                        record(c, "アプリ起動: ${text.trim()}")
+                    }
+                } catch (e: Exception) {
+                    Log.w("RedmiMDM", "remote launch failed", e)
+                }
+            }
+            "remote_screenshot" -> takeScreenshot(c)
+        }
+    }
+
+    private fun inputText(c: Context, text: String): Boolean {
+        val svc = service ?: return false
+        return try {
+            val root = svc.rootInActiveWindow ?: return false
+            val focused = root.findFocus(
+                android.view.accessibility.AccessibilityNodeInfo.FOCUS_INPUT)
+                ?: return false
+            val args = Bundle().apply {
+                putCharSequence(
+                    android.view.accessibility.AccessibilityNodeInfo
+                        .ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+            }
+            focused.performAction(
+                android.view.accessibility.AccessibilityNodeInfo
+                    .ACTION_SET_TEXT, args)
+        } catch (e: Exception) {
+            Log.w("RedmiMDM", "remote text failed", e)
+            false
+        }
+    }
+
+    private fun takeScreenshot(c: Context) {
+        val svc = service ?: return
+        if (Build.VERSION.SDK_INT < 30) return
+        try {
+            svc.takeScreenshot(android.view.Display.DEFAULT_DISPLAY,
+                java.util.concurrent.Executors.newSingleThreadExecutor(),
+                object : AccessibilityService.TakeScreenshotCallback {
+                    override fun onSuccess(
+                        result: AccessibilityService.ScreenshotResult) {
+                        Thread {
+                            try {
+                                val hw = android.graphics.Bitmap.wrapHardwareBuffer(
+                                    result.hardwareBuffer, result.colorSpace)
+                                val bmp = hw?.copy(
+                                    android.graphics.Bitmap.Config.ARGB_8888, false)
+                                result.hardwareBuffer.close()
+                                if (bmp == null) return@Thread
+                                val scale = minOf(1f, 720f / bmp.width)
+                                val scaled = if (scale < 1f)
+                                    android.graphics.Bitmap.createScaledBitmap(
+                                        bmp, (bmp.width * scale).toInt(),
+                                        (bmp.height * scale).toInt(), true)
+                                else bmp
+                                val baos = java.io.ByteArrayOutputStream()
+                                scaled.compress(
+                                    android.graphics.Bitmap.CompressFormat.JPEG,
+                                    70, baos)
+                                val b64 = android.util.Base64.encodeToString(
+                                    baos.toByteArray(), android.util.Base64.NO_WRAP)
+                                val body = JSONObject()
+                                    .put("image_b64", b64)
+                                    .put("width", scaled.width)
+                                    .put("height", scaled.height)
+                                    .put("at", System.currentTimeMillis())
+                                deviceHttp(c, "POST", "/api/device/screenshot", body)
+                                record(c, "スクリーンショット取得")
+                            } catch (e: Exception) {
+                                Log.w("RedmiMDM", "screenshot upload failed", e)
+                            }
+                        }.start()
+                    }
+                    override fun onFailure(errorCode: Int) {
+                        Log.w("RedmiMDM", "screenshot failed code=$errorCode")
+                    }
+                })
+        } catch (e: Exception) {
+            Log.w("RedmiMDM", "takeScreenshot failed", e)
+        }
+    }
+}
+
+// サーバーから来たコマンドを実行する（サービス定期ポーリングと一括確認で共用）。
+// 戻り値は locate コマンドが含まれていたかどうか。
+fun executeCommands(c: Context, commands: JSONArray): Boolean {
+    var locateNow = false
+    for (idx in 0 until commands.length()) {
+        val obj = commands.optJSONObject(idx)
+        val cmd = obj?.optString("command") ?: commands.optString(idx)
+        val text = obj?.optString("text") ?: ""
+        when (cmd) {
+            "lock" -> try { dpm(c).lockNow() } catch (e: Exception) { }
+            "locate" -> locateNow = true
+            "reboot" -> try { dpm(c).reboot(adminComponent(c)) }
+                catch (e: Exception) { Log.w("RedmiMDM", "reboot failed", e) }
+            "wipe" -> try { dpm(c).wipeData(0) }
+                catch (e: Exception) { Log.w("RedmiMDM", "wipe failed", e) }
+            "ring" -> ringDevice(c)
+            "message" -> showAdminMessage(c, text)
+            "totp_reset" -> TotpGate.reset(c)
+            "update_check" -> try {
+                AppUpdater.checkAndInstall(c)
+            } catch (e: Exception) {
+                Log.w("RedmiMDM", "forced update check failed", e)
+            }
+            // 取得・ダウンロードに時間がかかるので別スレッドで実行し、
+            // ポーリング／状態報告を止めない。結果は次回報告に乗る。
+            "install_package" -> Thread {
+                AuroraInstaller.install(c, text)
+            }.start()
+            "uninstall_package" -> Thread {
+                AuroraInstaller.uninstall(c, text)
+            }.start()
+            // 緊急用の一時完全制限解除（textは分数、既定60分）
+            "full_unlock" -> FullUnlock.grant(c,
+                text.toIntOrNull() ?: 60, "server")
+            "full_unlock_end" -> FullUnlock.end(c)
+            // 遠隔操作（タップ・スワイプ・キー・文字入力・起動・撮影）
+            "remote_tap", "remote_swipe", "remote_key", "remote_text",
+            "remote_launch", "remote_screenshot" ->
+                Thread { RemoteControl.handle(c, cmd, text) }.start()
+        }
+    }
+    return locateNow
+}
+
+// 「新しいデータが来ていないか一括確認」。
+// サーバーpoll（コマンド取得・実行）→ポリシー再取得・再適用→
+// 位置・状態report送信→アプリ更新確認をまとめて実行し、
+// 項目ごとの結果を表示用文字列で返す。
+// ネットワーク処理を含むので必ずバックグラウンドスレッドから呼ぶこと。
+object SyncCheck {
+    fun run(c: Context): String {
+        val lines = mutableListOf<String>()
+        if (Prefs.server(c).isEmpty()) {
+            lines.add("❌ サーバー接続: 接続先が未設定です")
+        } else {
+            try {
+                val prevPolicy = Prefs.get(c).getString("last_policy_json", "")
+                val res = deviceHttp(c, "GET", "/api/device/poll", null)
+                    ?: throw Exception("応答なし")
+                Prefs.get(c).edit()
+                    .putLong("last_poll_ok_at", System.currentTimeMillis())
+                    .apply()
+                lines.add("✅ サーバー接続: OK")
+                val policy = res.optJSONObject("policy") ?: JSONObject()
+                applyPolicy(c, policy)
+                lines.add(if (prevPolicy != policy.toString())
+                    "🔄 ポリシー: 新しいポリシーを適用しました"
+                else "✅ ポリシー: 変更なし")
+                val commands = res.optJSONArray("commands") ?: JSONArray()
+                if (commands.length() == 0) {
+                    lines.add("✅ コマンド: 新しいコマンドなし")
+                } else {
+                    val names = (0 until commands.length()).map {
+                        commands.optJSONObject(it)?.optString("command")
+                            ?: commands.optString(it)
+                    }
+                    executeCommands(c, commands)
+                    lines.add("🔄 コマンド: ${commands.length()}件実行" +
+                        "（" + names.joinToString(", ") + "）")
+                }
+            } catch (e: Exception) {
+                lines.add("❌ サーバー接続: NG（" +
+                    (e.message ?: e.javaClass.simpleName) + "）")
+                lines.add("⚠️ コマンド・ポリシー: 取得できませんでした")
+            }
+            try {
+                sendStatusReport(c, currentLocation(c))
+                lines.add("✅ 状態・位置の送信: OK")
+            } catch (e: Exception) {
+                lines.add("❌ 状態・位置の送信: NG（" +
+                    (e.message ?: e.javaClass.simpleName) + "）")
+            }
+        }
+        try {
+            val (latest, msg) = AppUpdater.checkOnly(c)
+            lines.add((if (latest) "✅ アプリ更新: " else "⚠️ アプリ更新: ") + msg +
+                if (latest) "" else "（一般画面の「アップデートを確認」で更新）")
+        } catch (e: Exception) {
+            lines.add("❌ アプリ更新: 確認失敗（" +
+                (e.message ?: e.javaClass.simpleName) + "）")
+        }
+        return lines.joinToString("\n")
     }
 }
 
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(c: Context, i: Intent) {
+        Failsafe.install(c)
         grantOwnPermissions(c)
         // 一時完全制限解除の期限が再起動中に切れていたら制限へ復帰、
         // まだ期限内なら解除状態を維持する（再起動をまたいで保持）。
@@ -1623,6 +2951,7 @@ class MdmService : Service() {
     override fun onBind(i: Intent?) = null
 
     override fun onStartCommand(i: Intent?, flags: Int, startId: Int): Int {
+        Failsafe.install(this)
         // startForeground(type=location)より前に権限を付与する。
         // 順序が逆だと位置情報未許可でSecurityExceptionになりクラッシュする。
         grantOwnPermissions(this)
@@ -1679,6 +3008,19 @@ class MdmService : Service() {
 
     private fun loop() {
         while (running) {
+            try { Failsafe.resetCounterIfStable(this) } catch (e: Exception) { }
+            // ブロック画面サービスが無効化されていたら再有効化＋suspend代替
+            try {
+                if (!BlockAccessibilityService.running) {
+                    ensureAccessibilityEnabled(this)
+                    if (!BlockAccessibilityService.running &&
+                        !FullUnlock.isActive(this)) {
+                        reapplyStoredPolicy(this)
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w("RedmiMDM", "accessibility watchdog loop failed", e)
+            }
             // 一時完全制限解除の期限切れを毎分チェックして自動復帰
             try { FullUnlock.checkExpiry(this) } catch (e: Exception) {
                 Log.w("RedmiMDM", "full unlock expiry check failed", e)
@@ -1712,222 +3054,21 @@ class MdmService : Service() {
         }
     }
 
-    private fun http(method: String, path: String, body: JSONObject?): JSONObject? {
-        val base = Prefs.server(this); if (base.isEmpty()) return null
-        val conn = URL(base + path).openConnection() as HttpURLConnection
-        conn.requestMethod = method
-        conn.connectTimeout = 15_000; conn.readTimeout = 15_000
-        conn.setRequestProperty("Authorization", "Bearer " + Prefs.token(this))
-        if (body != null) {
-            conn.doOutput = true
-            conn.setRequestProperty("Content-Type", "application/json")
-            OutputStreamWriter(conn.outputStream).use { it.write(body.toString()) }
-        }
-        val text = conn.inputStream.bufferedReader().readText()
-        return if (text.isBlank()) JSONObject() else JSONObject(text)
-    }
-
-    private fun ringDevice() {
-        Thread {
-            try {
-                val am = getSystemService(AudioManager::class.java)
-                val prev = am.getStreamVolume(AudioManager.STREAM_ALARM)
-                am.setStreamVolume(AudioManager.STREAM_ALARM,
-                    am.getStreamMaxVolume(AudioManager.STREAM_ALARM), 0)
-                val tg = android.media.ToneGenerator(
-                    AudioManager.STREAM_ALARM, 100)
-                repeat(10) {
-                    tg.startTone(android.media.ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD, 800)
-                    Thread.sleep(1000)
-                }
-                tg.release()
-                am.setStreamVolume(AudioManager.STREAM_ALARM, prev, 0)
-            } catch (e: Exception) { Log.w("RedmiMDM", "ring failed", e) }
-        }.start()
-    }
-
-    private fun showAdminMessage(text: String) {
-        // 借りる人向け画面でも見られるよう直近メッセージを保存する
-        try {
-            Prefs.get(this).edit()
-                .putString("admin_message", text)
-                .putLong("admin_message_at", System.currentTimeMillis())
-                .apply()
-        } catch (e: Exception) { }
-        try {
-            val nm = getSystemService(NotificationManager::class.java)
-            nm.createNotificationChannel(NotificationChannel(
-                "msg", "管理者メッセージ", NotificationManager.IMPORTANCE_HIGH))
-            nm.notify(2, Notification.Builder(this, "msg")
-                .setContentTitle("管理者からのメッセージ")
-                .setContentText(text)
-                .setStyle(Notification.BigTextStyle().bigText(text))
-                .setSmallIcon(android.R.drawable.ic_dialog_info).build())
-            startActivity(Intent(this, MessageActivity::class.java)
-                .putExtra("text", text)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-        } catch (e: Exception) { Log.w("RedmiMDM", "message failed", e) }
-    }
-
     private fun pollOnce() {
-        val res = http("GET", "/api/device/poll", null) ?: return
+        val res = deviceHttp(this, "GET", "/api/device/poll", null) ?: return
+        Prefs.get(this).edit()
+            .putLong("last_poll_ok_at", System.currentTimeMillis()).apply()
         val policy = res.optJSONObject("policy") ?: JSONObject()
         locationIntervalSec = maxOf(60, policy.optInt("location_interval_sec", 300))
         applyPolicy(this, policy)
         val commands = res.optJSONArray("commands") ?: JSONArray()
-        var locateNow = false
-        for (idx in 0 until commands.length()) {
-            val obj = commands.optJSONObject(idx)
-            val cmd = obj?.optString("command") ?: commands.optString(idx)
-            val text = obj?.optString("text") ?: ""
-            when (cmd) {
-                "lock" -> try { dpm(this).lockNow() } catch (e: Exception) { }
-                "locate" -> locateNow = true
-                "reboot" -> try { dpm(this).reboot(adminComponent(this)) }
-                    catch (e: Exception) { Log.w("RedmiMDM", "reboot failed", e) }
-                "wipe" -> try { dpm(this).wipeData(0) }
-                    catch (e: Exception) { Log.w("RedmiMDM", "wipe failed", e) }
-                "ring" -> ringDevice()
-                "message" -> showAdminMessage(text)
-                "totp_reset" -> TotpGate.reset(this)
-                "update_check" -> try {
-                    AppUpdater.checkAndInstall(this)
-                } catch (e: Exception) {
-                    Log.w("RedmiMDM", "forced update check failed", e)
-                }
-                // 取得・ダウンロードに時間がかかるので別スレッドで実行し、
-                // ポーリング／状態報告を止めない。結果は次回報告に乗る。
-                "install_package" -> Thread {
-                    AuroraInstaller.install(this, text)
-                }.start()
-                "uninstall_package" -> Thread {
-                    AuroraInstaller.uninstall(this, text)
-                }.start()
-                // 緊急用の一時完全制限解除（textは分数、既定60分）
-                "full_unlock" -> FullUnlock.grant(this,
-                    text.toIntOrNull() ?: 60, "server")
-                "full_unlock_end" -> FullUnlock.end(this)
-            }
-        }
+        val locateNow = executeCommands(this, commands)
         val now = System.currentTimeMillis()
         if (locateNow || now - lastLocationAt >= locationIntervalSec * 1000L) {
-            sendLocation()
+            sendStatusReport(this, currentLocation(this))
             lastLocationAt = now
         } else {
-            sendStatus(null)
+            sendStatusReport(this, null)
         }
-    }
-
-    private fun currentLocation(): Location? {
-        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
-            != PackageManager.PERMISSION_GRANTED) return null
-        val lm = getSystemService(LocationManager::class.java)
-        var best: Location? = null
-        for (provider in listOf(LocationManager.GPS_PROVIDER,
-                                LocationManager.NETWORK_PROVIDER)) {
-            try {
-                val loc = lm.getLastKnownLocation(provider)
-                if (loc != null && (best == null || loc.time > best!!.time)) best = loc
-            } catch (e: Exception) { }
-        }
-        // 古い場合は単発取得を試みる（電池配慮で最大20秒）
-        if (best == null || System.currentTimeMillis() - best.time > 120_000) {
-            try {
-                val latch = java.util.concurrent.CountDownLatch(1)
-                var fresh: Location? = null
-                val listener = object : android.location.LocationListener {
-                    override fun onLocationChanged(l: Location) { fresh = l; latch.countDown() }
-                    @Deprecated("deprecated") override fun onStatusChanged(p: String?, s: Int, e: Bundle?) {}
-                    override fun onProviderEnabled(p: String) {}
-                    override fun onProviderDisabled(p: String) { latch.countDown() }
-                }
-                Handler(mainLooper).post {
-                    try {
-                        lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 0L, 0f, listener)
-                    } catch (e: Exception) { latch.countDown() }
-                }
-                latch.await(20, java.util.concurrent.TimeUnit.SECONDS)
-                Handler(mainLooper).post { try { lm.removeUpdates(listener) } catch (e: Exception) {} }
-                if (fresh != null) best = fresh
-            } catch (e: Exception) { }
-        }
-        return best
-    }
-
-    private fun sendLocation() {
-        val loc = currentLocation()
-        sendStatus(loc)
-    }
-
-    private fun sendStatus(loc: Location?) {
-        val body = JSONObject()
-        body.put("device_owner", dpm(this).isDeviceOwnerApp(packageName))
-        body.put("model", Build.MODEL)
-        body.put("android_version", Build.VERSION.RELEASE)
-        body.put("security_patch", Build.VERSION.SECURITY_PATCH ?: "")
-        body.put("app_version_code", AppUpdater.currentVersionCode(this))
-        body.put("accessibility_running", BlockAccessibilityService.running)
-        // TOTPロックの有効/無効だけ報告する（秘密鍵は絶対に送らない）
-        body.put("totp_enabled", TotpGate.isEnabled(this))
-        // Android設定アプリのTOTP保護が実際に効いているか
-        // （ポリシーONかつTOTP登録済み）
-        body.put("settings_totp_protected", settingsTotpProtected(this))
-        // 接続診断用: アップデート確認結果と直近エラー
-        val prefs = Prefs.get(this)
-        body.put("update_check_result",
-            prefs.getString("update_check_result", "") ?: "")
-        body.put("update_check_at", prefs.getLong("update_check_at", 0L))
-        body.put("last_error", prefs.getString("last_error", "") ?: "")
-        body.put("last_error_at", prefs.getLong("last_error_at", 0L))
-        // ブロック画面の一時解除（直近1件）の記録
-        body.put("temp_unlock_pkg", prefs.getString("temp_unlock_pkg", "") ?: "")
-        body.put("temp_unlock_at", prefs.getLong("temp_unlock_at", 0L))
-        body.put("temp_unlock_until", prefs.getLong("temp_unlock_until", 0L))
-        // 緊急用の一時完全制限解除の状態
-        body.put("full_unlock_active", FullUnlock.isActive(this))
-        body.put("full_unlock_until", FullUnlock.until(this))
-        body.put("full_unlock_started_at",
-            prefs.getLong("full_unlock_started_at", 0L))
-        body.put("full_unlock_source",
-            prefs.getString("full_unlock_source", "") ?: "")
-        // アプリ強制インストール／アンインストールの直近結果
-        body.put("install_result_pkg", prefs.getString("install_result_pkg", "") ?: "")
-        body.put("install_result", prefs.getString("install_result", "") ?: "")
-        body.put("install_result_version",
-            prefs.getString("install_result_version", "") ?: "")
-        body.put("install_result_at", prefs.getLong("install_result_at", 0L))
-        body.put("blocked_packages", JSONArray(
-            (Prefs.get(this).getStringSet("blocked", emptySet()) ?: emptySet())
-                .toList()))
-        try {
-            val stat = android.os.StatFs(android.os.Environment
-                .getDataDirectory().absolutePath)
-            body.put("storage_free_gb",
-                stat.availableBytes / 1024 / 1024 / 1024)
-            body.put("storage_total_gb",
-                stat.totalBytes / 1024 / 1024 / 1024)
-        } catch (e: Exception) { }
-        try {
-            val bm2 = getSystemService(BatteryManager::class.java)
-            body.put("charging", bm2.isCharging)
-        } catch (e: Exception) { }
-        val bm = getSystemService(BatteryManager::class.java)
-        body.put("battery", bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY))
-        if (loc != null) {
-            body.put("lat", loc.latitude); body.put("lon", loc.longitude)
-            body.put("accuracy", loc.accuracy.toDouble()); body.put("loc_time", loc.time)
-        }
-        // インストール済みアプリ一覧（制限対象を選ぶため）
-        try {
-            val apps = JSONArray()
-            for (app in packageManager.getInstalledApplications(0)) {
-                if (app.flags and android.content.pm.ApplicationInfo.FLAG_SYSTEM == 0) {
-                    apps.put(JSONObject().put("pkg", app.packageName)
-                        .put("label", packageManager.getApplicationLabel(app).toString()))
-                }
-            }
-            body.put("apps", apps)
-        } catch (e: Exception) { }
-        http("POST", "/api/device/report", body)
     }
 }
