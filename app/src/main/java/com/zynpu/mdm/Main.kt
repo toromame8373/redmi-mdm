@@ -102,7 +102,7 @@ object Prefs {
     fun token(c: Context) = get(c).getString("token", "") ?: ""
 }
 
-// 設定画面のTOTP（Google Authenticator等の6桁コード）ロック。
+// 設定画面のTOTP（認証アプリの6桁コード）ロック。
 // 秘密鍵は端末内のSharedPreferencesにだけ保存し、サーバーへは送らない。
 object TotpGate {
     private const val KEY_SECRET = "totp_secret"
@@ -357,9 +357,10 @@ const val SETTINGS_PKG = "com.android.settings"
 
 // Android設定アプリのTOTP保護が今有効か。
 // ポリシーONかつTOTP登録済みのときだけ有効（未登録なら締め出し防止で無効）。
+// 緊急用の一時完全制限解除（FullUnlock）中は無効。
 fun settingsTotpProtected(c: Context): Boolean =
     Prefs.get(c).getBoolean("settings_totp_protected", false) &&
-        TotpGate.isEnabled(c)
+        TotpGate.isEnabled(c) && !FullUnlock.isActive(c)
 
 // ブロック対象にされても絶対に弾かないパッケージ（自アプリ・電話・
 // システムUI・ランチャー等）。誤って入れられても端末が使えなくならないため。
@@ -411,6 +412,232 @@ object TempUnlock {
     }
 }
 
+// 緊急用の一時完全制限解除（v0.5.2以降）。
+// ネットワーク不具合等で端末がまともに使えなくなったとき、管理者が
+// 設定画面（TOTP解除後）または管理画面コマンドから、指定時間だけ
+// 全制限を外すためのもの。期限はPrefsに保存するので再起動をまたいでも
+// 保持され、期限切れなら次回チェック時に保存済みポリシーへ自動復帰する
+// （ネットワークが切れていても復帰できるよう、直近ポリシーを端末に保存）。
+// デバイスオーナー自体は外さない（外すと復旧不能になるため）。
+// 管理アプリ自身のアンインストール禁止だけは安全のため維持する。
+object FullUnlock {
+    fun until(c: Context): Long =
+        Prefs.get(c).getLong("full_unlock_until", 0L)
+
+    fun isActive(c: Context): Boolean =
+        until(c) > System.currentTimeMillis()
+
+    fun remainingMs(c: Context): Long =
+        maxOf(0L, until(c) - System.currentTimeMillis())
+
+    fun grant(c: Context, minutes: Int, source: String) {
+        val now = System.currentTimeMillis()
+        val mins = minutes.coerceIn(5, 24 * 60)
+        Prefs.get(c).edit()
+            .putLong("full_unlock_until", now + mins * 60_000L)
+            .putLong("full_unlock_started_at", now)
+            .putString("full_unlock_source", source)
+            .apply()
+        liftAllRestrictions(c)
+        Log.i("RedmiMDM", "full unlock granted ${mins}min source=$source")
+    }
+
+    // 今すぐ制限を戻す（保存済みポリシーを再適用）。
+    fun end(c: Context) {
+        Prefs.get(c).edit().putLong("full_unlock_until", 0L).apply()
+        reapplyStoredPolicy(c)
+        Log.i("RedmiMDM", "full unlock ended, policy reapplied")
+    }
+
+    // 期限切れなら制限へ復帰する。サービスループ・起動時・
+    // ブロック画面サービス・アプリ表示時に呼ぶ。
+    fun checkExpiry(c: Context) {
+        val u = until(c)
+        if (u != 0L && u <= System.currentTimeMillis()) {
+            Prefs.get(c).edit().putLong("full_unlock_until", 0L).apply()
+            reapplyStoredPolicy(c)
+            Log.i("RedmiMDM", "full unlock expired, policy reapplied")
+        }
+    }
+}
+
+// 全制限を外す。デバイスオーナーと自アプリの削除禁止は維持する。
+fun liftAllRestrictions(c: Context) {
+    try {
+        val d = dpm(c); val admin = adminComponent(c)
+        if (!d.isDeviceOwnerApp(c.packageName)) return
+        try { d.setCameraDisabled(admin, false) } catch (e: Exception) { }
+        try { d.setScreenCaptureDisabled(admin, false) } catch (e: Exception) { }
+        try { d.setStatusBarDisabled(admin, false) } catch (e: Exception) { }
+        try { d.setKeyguardDisabled(admin, false) } catch (e: Exception) { }
+        try {
+            if (Build.VERSION.SDK_INT >= 28) d.setLocationEnabled(admin, true)
+        } catch (e: Exception) { }
+        val restrictions = listOf(
+            UserManager.DISALLOW_INSTALL_APPS,
+            UserManager.DISALLOW_FACTORY_RESET,
+            UserManager.DISALLOW_SAFE_BOOT,
+            UserManager.DISALLOW_DEBUGGING_FEATURES,
+            UserManager.DISALLOW_INSTALL_UNKNOWN_SOURCES,
+            UserManager.DISALLOW_CONFIG_VPN,
+            UserManager.DISALLOW_MODIFY_ACCOUNTS,
+            UserManager.DISALLOW_ADD_USER,
+            UserManager.DISALLOW_BLUETOOTH,
+            UserManager.DISALLOW_USB_FILE_TRANSFER,
+            UserManager.DISALLOW_UNINSTALL_APPS)
+        for (r in restrictions) {
+            try { d.clearUserRestriction(admin, r) } catch (e: Exception) { }
+        }
+        try { d.setMaximumTimeToLock(admin, 0) } catch (e: Exception) { }
+        try {
+            if (d.getAlwaysOnVpnPackage(admin) != null)
+                d.setAlwaysOnVpnPackage(admin, null, false)
+        } catch (e: Exception) { Log.w("RedmiMDM", "lift vpn failed", e) }
+        // ブロック対象アプリのsuspendを全部外す（ブロック画面も
+        // BlockAccessibilityService側でFullUnlock中は出さない）。
+        try {
+            val blocked = Prefs.get(c).getStringSet("blocked", emptySet())
+                ?: emptySet()
+            val toUnblock = (blocked + SETTINGS_PKG)
+                .filter { isInstalled(c, it) }.distinct().toTypedArray()
+            if (toUnblock.isNotEmpty())
+                d.setPackagesSuspended(admin, toUnblock, false)
+        } catch (e: Exception) { Log.w("RedmiMDM", "lift suspend failed", e) }
+        // 自アプリのアンインストール禁止だけは維持（安全のため）
+        try { d.setUninstallBlocked(admin, c.packageName, true) }
+        catch (e: Exception) { }
+    } catch (e: Exception) {
+        Log.w("RedmiMDM", "liftAllRestrictions failed", e)
+    }
+}
+
+fun isInstalled(c: Context, pkg: String): Boolean = try {
+    c.packageManager.getPackageInfo(pkg, 0); true
+} catch (e: PackageManager.NameNotFoundException) { false }
+
+// 保存済みの直近ポリシーを再適用する（ネットワーク不通でも復帰できる）。
+fun reapplyStoredPolicy(c: Context) {
+    val json = Prefs.get(c).getString("last_policy_json", "") ?: ""
+    if (json.isEmpty()) return
+    try { applyPolicy(c, JSONObject(json)) }
+    catch (e: Exception) { Log.w("RedmiMDM", "reapplyStoredPolicy failed", e) }
+}
+
+fun applyPolicy(c: Context, policy: JSONObject) {
+    // ネットワーク不通時の復帰用に直近ポリシーを保存しておく
+    try {
+        Prefs.get(c).edit()
+            .putString("last_policy_json", policy.toString())
+            .putBoolean("settings_totp_protected",
+                policy.optBoolean("settings_totp_protected", false))
+            .apply()
+    } catch (e: Exception) { }
+    val d = dpm(c); val admin = adminComponent(c)
+    if (!d.isDeviceOwnerApp(c.packageName)) return
+    // 一時完全制限解除中はポリシーを適用せず、制限が外れた状態を維持する
+    // （新しいポリシーは保存済みなので、期限切れ・手動復帰で反映される）。
+    if (FullUnlock.isActive(c)) {
+        liftAllRestrictions(c)
+        return
+    }
+    applyExtraPolicy(c, policy, d, admin)
+    // インストール制限
+    try {
+        if (policy.optBoolean("install_restricted", false)) {
+            d.addUserRestriction(admin, UserManager.DISALLOW_INSTALL_APPS)
+        } else {
+            d.clearUserRestriction(admin, UserManager.DISALLOW_INSTALL_APPS)
+        }
+    } catch (e: Exception) { }
+    // アプリ起動ブロック。同じリストで、AccessibilityServiceが動いて
+    // いればブロック画面（オーバーレイ）で弾き、動いていなければ
+    // 従来のsuspendで起動自体を止める（フォールバック）。
+    try {
+        ensureAccessibilityEnabled(c)
+        val blocked = mutableSetOf<String>()
+        val arr = policy.optJSONArray("blocked_packages") ?: JSONArray()
+        for (i in 0 until arr.length()) blocked.add(arr.optString(i))
+        // 保護ON＋TOTP登録済みなら設定アプリもブロック画面の対象に足す
+        if (settingsTotpProtected(c)) blocked.add(SETTINGS_PKG)
+        blocked.remove(c.packageName)
+        blocked.removeAll { isExemptPackage(c, it) }
+        val prev = Prefs.get(c).getStringSet("blocked", emptySet()) ?: emptySet()
+        if (BlockAccessibilityService.running) {
+            // ブロック画面で弾くのでsuspendは外す（前面検知のため）
+            val toUnblock = (prev + blocked)
+                .filter { isInstalled(c, it) }.toTypedArray()
+            if (toUnblock.isNotEmpty())
+                d.setPackagesSuspended(admin, toUnblock, false)
+        } else {
+            // 設定アプリはsuspendしない（起動自体を止めるとTOTP一時解除が
+            // 使えず締め出しになるため）。ブロック画面が無い間は開けてしまうが、
+            // サービス復帰で再び保護される。念のためsuspendも外しておく。
+            val toBlock = blocked.filter { it != SETTINGS_PKG && isInstalled(c, it) }
+                .toTypedArray()
+            val toUnblock = (prev.filter { it !in blocked && isInstalled(c, it) } +
+                listOf(SETTINGS_PKG).filter { isInstalled(c, it) })
+                .distinct().toTypedArray()
+            if (toBlock.isNotEmpty()) d.setPackagesSuspended(admin, toBlock, true)
+            if (toUnblock.isNotEmpty())
+                d.setPackagesSuspended(admin, toUnblock, false)
+        }
+        Prefs.get(c).edit().putStringSet("blocked", blocked).apply()
+    } catch (e: Exception) {
+        Log.w("RedmiMDM", "applyPolicy block failed", e)
+    }
+}
+
+// 管理画面の各種トグル。全部try/catchで、失敗しても他に影響させない。
+fun applyExtraPolicy(c: Context, policy: JSONObject, d: DevicePolicyManager,
+                     admin: ComponentName) {
+    fun bool(key: String) = policy.optBoolean(key, false)
+    try { d.setCameraDisabled(admin, bool("camera_disabled")) } catch (e: Exception) { }
+    try { d.setScreenCaptureDisabled(admin, bool("screen_capture_disabled")) } catch (e: Exception) { }
+    try { d.setStatusBarDisabled(admin, bool("status_bar_disabled")) } catch (e: Exception) { }
+    try { d.setKeyguardDisabled(admin, bool("keyguard_disabled")) } catch (e: Exception) { }
+    try {
+        if (Build.VERSION.SDK_INT >= 28)
+            d.setLocationEnabled(admin, !bool("location_disabled"))
+    } catch (e: Exception) { }
+    // ユーザー制限系
+    val restrictions = mapOf(
+        "disallow_factory_reset" to UserManager.DISALLOW_FACTORY_RESET,
+        "disallow_safe_boot" to UserManager.DISALLOW_SAFE_BOOT,
+        "disallow_debugging" to UserManager.DISALLOW_DEBUGGING_FEATURES,
+        "disallow_unknown_sources" to UserManager.DISALLOW_INSTALL_UNKNOWN_SOURCES,
+        "disallow_vpn_config" to UserManager.DISALLOW_CONFIG_VPN,
+        "disallow_modify_accounts" to UserManager.DISALLOW_MODIFY_ACCOUNTS,
+        "disallow_add_user" to UserManager.DISALLOW_ADD_USER,
+        "disallow_bluetooth" to UserManager.DISALLOW_BLUETOOTH,
+        "disallow_usb_file_transfer" to UserManager.DISALLOW_USB_FILE_TRANSFER,
+        "disallow_uninstall_apps" to UserManager.DISALLOW_UNINSTALL_APPS)
+    for ((key, restriction) in restrictions) {
+        try {
+            if (bool(key)) d.addUserRestriction(admin, restriction)
+            else d.clearUserRestriction(admin, restriction)
+        } catch (e: Exception) { }
+    }
+    // 自動ロックまでの時間（秒、0で無効）
+    try {
+        val sec = policy.optLong("max_time_to_lock_sec", 0)
+        d.setMaximumTimeToLock(admin, if (sec > 0) sec * 1000 else 0)
+    } catch (e: Exception) { }
+    // 常時接続VPN（空文字で解除）。間違ったパッケージ名だと通信が止まるため
+    // インストール済みの場合のみ設定する。
+    try {
+        val vpnPkg = policy.optString("always_on_vpn_package", "").trim()
+        val current = d.getAlwaysOnVpnPackage(admin)
+        if (vpnPkg.isEmpty()) {
+            if (current != null) d.setAlwaysOnVpnPackage(admin, null, false)
+        } else if (isInstalled(c, vpnPkg)) {
+            d.setAlwaysOnVpnPackage(admin, vpnPkg,
+                bool("always_on_vpn_lockdown"))
+        }
+    } catch (e: Exception) { Log.w("RedmiMDM", "always-on vpn failed", e) }
+    // 自アプリのアンインストール禁止（常時）
+    try { d.setUninstallBlocked(admin, c.packageName, true) } catch (e: Exception) { }
+}
+
 // 制限対象アプリが前面に来たら全画面オーバーレイで覆い、ホームへ追い出す。
 class BlockAccessibilityService : AccessibilityService() {
     companion object { @Volatile var running = false }
@@ -435,6 +662,13 @@ class BlockAccessibilityService : AccessibilityService() {
         if (event?.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
         val pkg = event.packageName?.toString() ?: return
         if (pkg == packageName) return
+        // 緊急用の一時完全制限解除中はブロック画面を出さない。
+        // 期限切れならここで制限へ復帰させる。
+        FullUnlock.checkExpiry(this)
+        if (FullUnlock.isActive(this)) {
+            if (overlay != null) removeOverlay()
+            return
+        }
         val blocked = Prefs.get(this).getStringSet("blocked", emptySet())
             ?: emptySet()
         if (pkg in blocked && !isExemptPackage(this, pkg)) {
@@ -693,18 +927,36 @@ class MainActivity : Activity() {
     // この起動でTOTP認証を通ったかどうか。画面を閉じたら毎回認証し直し。
     private var unlocked = false
     private var enrolling = false // 登録画面表示中か（戻るボタンの扱い用）
+    // 現在の画面: home（借りる人向け）/ lock / enroll / settings
+    private var currentScreen = "home"
     private val handler = Handler(Looper.getMainLooper())
+    private var homeStatusView: TextView? = null
+    // 管理者画面の自動ロック: 一定時間操作がなければTOTPロックへ戻す。
+    // 一時完全制限解除の期限管理とは別（ロックしても解除は継続）。
+    private var needsRelock = false
+    private val autoLockRunnable = Runnable {
+        if (unlocked && (currentScreen == "settings" ||
+                currentScreen == "enroll")) {
+            lockAdmin()
+        }
+    }
+    private val homeTicker = object : Runnable {
+        override fun run() {
+            if (currentScreen == "home") {
+                homeStatusView?.text = restrictionStatusText()
+                handler.postDelayed(this, 30_000)
+            }
+        }
+    }
 
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
         grantOwnPermissions(this)
+        FullUnlock.checkExpiry(this)
         // サーバー未設定でも自動アップデート確認のためサービスを起動する
         startForegroundService(Intent(this, MdmService::class.java))
-        when {
-            TotpGate.isEnabled(this) -> showLock()
-            Prefs.server(this).isEmpty() -> showSettings() // 初回セットアップ
-            else -> showEnroll() // 設定済みだがTOTP未登録（アップデート直後等）
-        }
+        // 最初の画面は借りる人向け。管理者用設定はそこから入る。
+        showHome()
     }
 
     override fun onDestroy() {
@@ -712,12 +964,292 @@ class MainActivity : Activity() {
         super.onDestroy()
     }
 
+    // アプリをバックグラウンドへ回したら即ロック（再表示時にTOTP再入力）。
+    override fun onPause() {
+        super.onPause()
+        if (unlocked && !isChangingConfigurations) {
+            unlocked = false
+            needsRelock = true
+            handler.removeCallbacks(autoLockRunnable)
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (needsRelock) {
+            needsRelock = false
+            enrolling = false
+            if (currentScreen == "settings" || currentScreen == "enroll") {
+                if (TotpGate.isEnabled(this)) showLock() else showHome()
+            }
+        }
+    }
+
+    // 操作（タップ・キー）で自動ロックのタイマーをリセットする。
+    override fun dispatchTouchEvent(ev: android.view.MotionEvent): Boolean {
+        if (ev.action == android.view.MotionEvent.ACTION_DOWN)
+            scheduleAutoLock()
+        return super.dispatchTouchEvent(ev)
+    }
+
+    override fun dispatchKeyEvent(ev: KeyEvent): Boolean {
+        if (ev.action == KeyEvent.ACTION_DOWN) scheduleAutoLock()
+        return super.dispatchKeyEvent(ev)
+    }
+
+    private fun autoLockSec(): Int =
+        Prefs.get(this).getInt("admin_autolock_sec", 120)
+
+    private fun scheduleAutoLock() {
+        handler.removeCallbacks(autoLockRunnable)
+        val sec = autoLockSec()
+        if (unlocked && sec > 0 && (currentScreen == "settings" ||
+                currentScreen == "enroll")) {
+            handler.postDelayed(autoLockRunnable, sec * 1000L)
+        }
+    }
+
+    private fun lockAdmin() {
+        unlocked = false
+        enrolling = false
+        handler.removeCallbacks(autoLockRunnable)
+        Toast.makeText(this, "自動ロックしました", Toast.LENGTH_SHORT).show()
+        if (TotpGate.isEnabled(this)) showLock() else showHome()
+    }
+
     @Deprecated("deprecated")
     override fun onBackPressed() {
-        // 登録画面からは、認証済み（再登録）の場合だけ設定画面へ戻れる。
-        // 未認証の初回登録では戻る＝アプリ終了（設定画面へは入れない）。
-        if (enrolling && unlocked) { enrolling = false; showSettings() }
-        else finish()
+        when {
+            // 登録画面からは、認証済み（再登録）の場合だけ設定画面へ戻れる。
+            enrolling && unlocked -> { enrolling = false; showSettings() }
+            currentScreen == "home" -> finish()
+            else -> {
+                // 管理者画面から借りる人向け画面へ戻ったら認証は切る
+                // （再び入るにはTOTPコードが必要）。
+                unlocked = false
+                enrolling = false
+                showHome()
+            }
+        }
+    }
+
+    // 制限状態の表示文（借りる人向け画面・設定画面共通）。
+    private fun restrictionStatusText(): String {
+        return if (FullUnlock.isActive(this)) {
+            val remainMin = (FullUnlock.remainingMs(this) + 59_999) / 60_000
+            val untilText = java.text.SimpleDateFormat("HH:mm",
+                java.util.Locale.JAPAN).format(java.util.Date(FullUnlock.until(this)))
+            "現在の状態: 一時解除中（あと約${remainMin}分、${untilText}まで）\n" +
+                "管理者により一時的に制限が外されています。時間が過ぎると自動で制限に戻ります。"
+        } else {
+            "現在の状態: 制限中（管理ポリシーが適用されています）"
+        }
+    }
+
+    private fun appLabel(pkg: String): String = try {
+        val ai = packageManager.getApplicationInfo(pkg, 0)
+        packageManager.getApplicationLabel(ai).toString()
+    } catch (e: Exception) { pkg }
+
+    // 直近ポリシーから有効な制限の日本語一覧を作る（借りる人向け表示用）。
+    private fun activeRestrictionLabels(): List<String> {
+        val labels = linkedMapOf(
+            "install_restricted" to "アプリのインストール制限",
+            "camera_disabled" to "カメラ無効化",
+            "screen_capture_disabled" to "スクリーンショット／画面録画禁止",
+            "status_bar_disabled" to "ステータスバー無効化",
+            "keyguard_disabled" to "ロック画面無効化",
+            "location_disabled" to "位置情報の無効化",
+            "disallow_factory_reset" to "初期化（工場出荷時リセット）禁止",
+            "disallow_safe_boot" to "セーフモード禁止",
+            "disallow_debugging" to "USBデバッグ禁止",
+            "disallow_unknown_sources" to "提供元不明アプリのインストール禁止",
+            "disallow_vpn_config" to "VPN設定変更禁止",
+            "disallow_modify_accounts" to "アカウント追加・削除禁止",
+            "disallow_add_user" to "ユーザー追加禁止",
+            "disallow_bluetooth" to "Bluetooth無効化",
+            "disallow_usb_file_transfer" to "USBファイル転送禁止",
+            "disallow_uninstall_apps" to "アプリのアンインストール禁止",
+            "settings_totp_protected" to "Android設定アプリの認証保護")
+        val json = Prefs.get(this).getString("last_policy_json", "") ?: ""
+        if (json.isEmpty()) return emptyList()
+        val policy = try { JSONObject(json) } catch (e: Exception) {
+            return emptyList()
+        }
+        val out = mutableListOf<String>()
+        for ((key, label) in labels) {
+            if (policy.optBoolean(key, false)) out.add(label)
+        }
+        if (policy.optString("always_on_vpn_package", "").isNotEmpty())
+            out.add("常時接続VPN")
+        if (policy.optLong("max_time_to_lock_sec", 0) > 0)
+            out.add("自動ロック")
+        return out
+    }
+
+    // ---- 借りる人向け画面（見られるだけ。制限は外せない） ----
+    private fun showHome() {
+        currentScreen = "home"
+        enrolling = false
+        FullUnlock.checkExpiry(this)
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setPadding(48, 48, 48, 48)
+        }
+        layout.addView(TextView(this).apply {
+            text = "貸出端末"
+            textSize = 24f; setPadding(0, 0, 0, 16)
+        })
+        layout.addView(TextView(this).apply {
+            text = "この端末は管理者により管理されています。\n\n" +
+                "・位置情報が管理者へ送信されます\n" +
+                "・アプリの起動やインストールが制限される場合があります\n" +
+                "・管理者が遠隔で画面ロック・音鳴らし・メッセージ表示を" +
+                "行う場合があります\n\n" +
+                "この画面では現在の状態を確認できます。" +
+                "制限を外したり設定を変えたりはできません。"
+            textSize = 16f; setPadding(0, 0, 0, 24)
+        })
+        val status = TextView(this).apply {
+            text = restrictionStatusText()
+            textSize = 16f; setPadding(0, 0, 0, 24)
+        }
+        homeStatusView = status
+        layout.addView(status)
+        handler.removeCallbacks(homeTicker)
+        handler.postDelayed(homeTicker, 30_000)
+        // ブロックされているアプリ一覧
+        val blocked = (Prefs.get(this).getStringSet("blocked", emptySet())
+            ?: emptySet()).sorted()
+        layout.addView(TextView(this).apply {
+            text = if (blocked.isEmpty()) {
+                "起動が制限されているアプリ: なし"
+            } else {
+                "起動が制限されているアプリ:\n" +
+                    blocked.joinToString("\n") { "・" + appLabel(it) }
+            }
+            textSize = 16f; setPadding(0, 0, 0, 24)
+        })
+        // その他の制限
+        val restrictions = activeRestrictionLabels()
+        layout.addView(TextView(this).apply {
+            text = if (restrictions.isEmpty()) {
+                "その他の制限: なし"
+            } else {
+                "その他の制限:\n" + restrictions.joinToString("\n") { "・$it" }
+            }
+            textSize = 16f; setPadding(0, 0, 0, 24)
+        })
+        // 管理者からのメッセージ（直近1件、あれば）
+        val msg = Prefs.get(this).getString("admin_message", "") ?: ""
+        if (msg.isNotEmpty()) {
+            val at = Prefs.get(this).getLong("admin_message_at", 0L)
+            val atText = if (at > 0) "\n（" + java.text.SimpleDateFormat(
+                "M/d HH:mm", java.util.Locale.JAPAN)
+                .format(java.util.Date(at)) + "）" else ""
+            layout.addView(TextView(this).apply {
+                text = "管理者からのメッセージ:\n$msg$atText"
+                textSize = 16f; setPadding(0, 0, 0, 24)
+            })
+        }
+        layout.addView(TextView(this).apply {
+            text = "困ったときは\n" +
+                "端末が使えない・制限で困る場合は、管理者に連絡してください。" +
+                "勝手に初期化したり、管理アプリを消そうとしたりしないでください。"
+            textSize = 16f; setPadding(0, 0, 0, 24)
+        })
+        // アップデート確認は借りる人画面にも置く（ロック解除不要）
+        layout.addView(TextView(this).apply {
+            text = "現在のバージョン: v" + AppUpdater.currentVersionName(this@MainActivity) +
+                "（versionCode " + AppUpdater.currentVersionCode(this@MainActivity) + "）"
+            textSize = 15f
+        })
+        val updateStatus = TextView(this).apply { textSize = 15f }
+        layout.addView(Button(this).apply {
+            text = "アップデートを確認"
+            setOnClickListener {
+                isEnabled = false
+                updateStatus.text = "確認中…"
+                Thread {
+                    val msg2 = try {
+                        AppUpdater.checkAndInstall(this@MainActivity)
+                    } catch (e: Exception) {
+                        Log.w("RedmiMDM", "home update check failed", e)
+                        "確認に失敗しました: " + (e.message ?: e.javaClass.simpleName)
+                    }
+                    runOnUiThread {
+                        updateStatus.text = msg2
+                        isEnabled = true
+                    }
+                }.start()
+            }
+        })
+        layout.addView(updateStatus)
+        // 一般（借りる人）画面は緑背景＋下部タブ
+        showWithTabs(ScrollView(this).apply { addView(layout) }, admin = false)
+    }
+
+    // 管理者用設定への入口。TOTP登録済みならロック画面、
+    // 未設定（初回セットアップ）なら設定画面、
+    // 設定済みだがTOTP未登録なら先に登録画面（従来どおり）。
+    private fun openAdmin() {
+        when {
+            TotpGate.isEnabled(this) -> showLock()
+            Prefs.server(this).isEmpty() -> showSettings()
+            else -> showEnroll()
+        }
+    }
+
+    // 画面下部のタブ（一般／管理者）付きで表示する。
+    // 一般（借りる人が見てもいいところ）は緑色背景、
+    // 管理者側（ロック・登録・設定）は少し赤色の背景にして、
+    // 今どちらの画面か色で一目で分かるようにする。
+    // 背景は薄い色にして文字の可読性を保つ。
+    private fun showWithTabs(content: View, admin: Boolean) {
+        val bg = if (admin) Color.rgb(252, 231, 231)   // 少し赤色
+                 else Color.rgb(222, 243, 226)          // 緑色
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(bg)
+        }
+        root.addView(content, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+        root.addView(tabBar(admin))
+        setContentView(root)
+    }
+
+    private fun tabBar(admin: Boolean): LinearLayout {
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(
+                if (admin) Color.rgb(244, 205, 205) else Color.rgb(190, 226, 198))
+            setPadding(16, 12, 16, 12)
+        }
+        fun tab(label: String, selected: Boolean, selectedColor: Int,
+                onClick: () -> Unit): Button = Button(this).apply {
+            text = label
+            textSize = 17f
+            if (selected) {
+                setBackgroundColor(selectedColor)
+                setTextColor(Color.WHITE)
+                typeface = android.graphics.Typeface.DEFAULT_BOLD
+            }
+            setOnClickListener { onClick() }
+        }
+        bar.addView(tab("一般", !admin, Color.rgb(46, 125, 50)) {
+            // 一般タブへ戻るのは自由。管理者認証は切る。
+            if (currentScreen != "home") {
+                unlocked = false
+                enrolling = false
+                showHome()
+            }
+        }, LinearLayout.LayoutParams(0,
+            LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        bar.addView(tab("管理者", admin, Color.rgb(183, 28, 28)) {
+            // 管理者タブへ切り替えたらTOTPロック画面を経由する
+            if (currentScreen == "home") openAdmin()
+        }, LinearLayout.LayoutParams(0,
+            LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        return bar
     }
 
     private fun codeField(): EditText = EditText(this).apply {
@@ -740,16 +1272,18 @@ class MainActivity : Activity() {
             text = body; textSize = 16f
             setPadding(0, 0, 0, 24)
         })
-        setContentView(ScrollView(this).apply { addView(layout) })
+        // 管理者側（ロック・登録画面）は少し赤色背景＋下部タブ
+        showWithTabs(ScrollView(this).apply { addView(layout) }, admin = true)
         return layout
     }
 
     // ---- TOTPロック画面 ----
     private fun showLock() {
+        currentScreen = "lock"
         enrolling = false
         val layout = screen("認証が必要です",
-            "設定画面を開くには、Google Authenticator等の認証アプリに" +
-            "表示される6桁コードを入力してください。")
+            "設定画面を開くには、認証アプリに表示される6桁のコードを" +
+            "入力してください。")
         val field = codeField()
         val status = TextView(this).apply { textSize = 15f; gravity = Gravity.CENTER }
         val button = Button(this).apply { text = "ロック解除" }
@@ -816,11 +1350,12 @@ class MainActivity : Activity() {
 
     // ---- TOTP登録画面 ----
     private fun showEnroll(regenerate: Boolean = false) {
+        currentScreen = "enroll"
         enrolling = true
         val secret = TotpGate.pendingSecret(this, regenerate)
         val uri = Totp.otpauthUri(secret, Build.MODEL)
         val layout = screen("認証アプリの登録",
-            "設定画面の保護のため、Google Authenticator等の認証アプリへ" +
+            "設定画面の保護のため、認証アプリへ" +
             "登録してください。\n\n" +
             "1. 認証アプリで「セットアップキーを入力」を選び、下の秘密鍵を入力" +
             "（アカウント名は任意、キーの種類は「時間ベース」）\n" +
@@ -882,6 +1417,7 @@ class MainActivity : Activity() {
                 setOnClickListener { enrolling = false; showSettings() }
             })
         }
+        scheduleAutoLock()
     }
 
     private fun copyToClipboard(label: String, text: String) {
@@ -892,7 +1428,9 @@ class MainActivity : Activity() {
 
     // ---- 設定画面 ----
     private fun showSettings() {
+        currentScreen = "settings"
         enrolling = false
+        FullUnlock.checkExpiry(this)
         val layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; setPadding(48, 48, 48, 48)
         }
@@ -968,13 +1506,107 @@ class MainActivity : Activity() {
                 showEnroll(regenerate = TotpGate.isEnabled(this@MainActivity))
             }
         })
-        setContentView(ScrollView(this).apply { addView(layout) })
+        // 緊急用の一時完全制限解除（TOTP解除後のみ）。
+        // ネットワーク不具合等で端末がまともに使えなくなったとき用。
+        if (unlocked) {
+            layout.addView(TextView(this).apply {
+                text = "\n制限の一時解除（緊急用）\n" + restrictionStatusText()
+                textSize = 16f
+            })
+            if (FullUnlock.isActive(this)) {
+                layout.addView(Button(this).apply {
+                    text = "今すぐ制限を戻す"
+                    setOnClickListener {
+                        AlertDialog.Builder(this@MainActivity)
+                            .setTitle("制限を今すぐ戻しますか？")
+                            .setMessage("一時解除を終了し、元の管理ポリシーを" +
+                                "すぐに再適用します。")
+                            .setNegativeButton("キャンセル", null)
+                            .setPositiveButton("制限を戻す") { _, _ ->
+                                FullUnlock.end(this@MainActivity)
+                                Toast.makeText(this@MainActivity,
+                                    "制限を戻しました", Toast.LENGTH_SHORT).show()
+                                showSettings()
+                            }
+                            .show()
+                    }
+                })
+            } else {
+                layout.addView(Button(this).apply {
+                    text = "制限を一時解除"
+                    setOnClickListener {
+                        val choices = arrayOf("30分", "1時間", "3時間")
+                        val minutes = intArrayOf(30, 60, 180)
+                        AlertDialog.Builder(this@MainActivity)
+                            .setTitle("制限を一時解除")
+                            .setMessage("選んだ時間だけ全ての制限" +
+                                "（アプリブロック・各種禁止・常時VPN・" +
+                                "設定アプリ保護）を外します。\n" +
+                                "デバイスオーナーとこのアプリの削除禁止は" +
+                                "維持されます。時間が過ぎると自動で制限に戻ります。")
+                            .setItems(choices) { _, which ->
+                                FullUnlock.grant(this@MainActivity,
+                                    minutes[which], "device")
+                                Toast.makeText(this@MainActivity,
+                                    choices[which] + "だけ制限を解除しました",
+                                    Toast.LENGTH_LONG).show()
+                                showSettings()
+                            }
+                            .setNegativeButton("キャンセル", null)
+                            .show()
+                    }
+                })
+            }
+        }
+        // 管理者画面の自動ロック時間（既定2分、操作でタイマーリセット、
+        // バックグラウンドへ回したら即ロック）
+        val autoLockLabel = { sec: Int ->
+            when (sec) {
+                0 -> "無効"
+                30 -> "30秒"
+                60 -> "1分"
+                120 -> "2分"
+                300 -> "5分"
+                else -> "${sec}秒"
+            }
+        }
+        layout.addView(TextView(this).apply {
+            text = "\n管理者画面の自動ロック: " + autoLockLabel(autoLockSec()) +
+                "\n（操作がないと自動でロックし、アプリを離れると即ロックします）"
+            textSize = 16f
+        })
+        layout.addView(Button(this).apply {
+            text = "自動ロック時間を変更"
+            setOnClickListener {
+                val choices = arrayOf("30秒", "1分", "2分", "5分", "無効")
+                val secs = intArrayOf(30, 60, 120, 300, 0)
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle("自動ロック時間")
+                    .setItems(choices) { _, which ->
+                        Prefs.get(this@MainActivity).edit()
+                            .putInt("admin_autolock_sec", secs[which]).apply()
+                        Toast.makeText(this@MainActivity,
+                            "自動ロック: " + choices[which],
+                            Toast.LENGTH_SHORT).show()
+                        showSettings()
+                    }
+                    .setNegativeButton("キャンセル", null)
+                    .show()
+            }
+        })
+        // 管理者側（設定画面）は少し赤色背景＋下部タブ
+        showWithTabs(ScrollView(this).apply { addView(layout) }, admin = true)
+        scheduleAutoLock()
     }
 }
 
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(c: Context, i: Intent) {
         grantOwnPermissions(c)
+        // 一時完全制限解除の期限が再起動中に切れていたら制限へ復帰、
+        // まだ期限内なら解除状態を維持する（再起動をまたいで保持）。
+        FullUnlock.checkExpiry(c)
+        if (FullUnlock.isActive(c)) liftAllRestrictions(c)
         // サーバー未設定でも自動アップデート確認のためサービスを起動する
         c.startForegroundService(Intent(c, MdmService::class.java))
     }
@@ -1047,6 +1679,10 @@ class MdmService : Service() {
 
     private fun loop() {
         while (running) {
+            // 一時完全制限解除の期限切れを毎分チェックして自動復帰
+            try { FullUnlock.checkExpiry(this) } catch (e: Exception) {
+                Log.w("RedmiMDM", "full unlock expiry check failed", e)
+            }
             try { checkUpdateIfDue() } catch (e: Exception) {
                 Log.w("RedmiMDM", "update check failed", e)
             }
@@ -1111,6 +1747,13 @@ class MdmService : Service() {
     }
 
     private fun showAdminMessage(text: String) {
+        // 借りる人向け画面でも見られるよう直近メッセージを保存する
+        try {
+            Prefs.get(this).edit()
+                .putString("admin_message", text)
+                .putLong("admin_message_at", System.currentTimeMillis())
+                .apply()
+        } catch (e: Exception) { }
         try {
             val nm = getSystemService(NotificationManager::class.java)
             nm.createNotificationChannel(NotificationChannel(
@@ -1130,7 +1773,7 @@ class MdmService : Service() {
         val res = http("GET", "/api/device/poll", null) ?: return
         val policy = res.optJSONObject("policy") ?: JSONObject()
         locationIntervalSec = maxOf(60, policy.optInt("location_interval_sec", 300))
-        applyPolicy(policy)
+        applyPolicy(this, policy)
         val commands = res.optJSONArray("commands") ?: JSONArray()
         var locateNow = false
         for (idx in 0 until commands.length()) {
@@ -1160,6 +1803,10 @@ class MdmService : Service() {
                 "uninstall_package" -> Thread {
                     AuroraInstaller.uninstall(this, text)
                 }.start()
+                // 緊急用の一時完全制限解除（textは分数、既定60分）
+                "full_unlock" -> FullUnlock.grant(this,
+                    text.toIntOrNull() ?: 60, "server")
+                "full_unlock_end" -> FullUnlock.end(this)
             }
         }
         val now = System.currentTimeMillis()
@@ -1170,117 +1817,6 @@ class MdmService : Service() {
             sendStatus(null)
         }
     }
-
-    private fun applyPolicy(policy: JSONObject) {
-        val d = dpm(this); val admin = adminComponent(this)
-        if (!d.isDeviceOwnerApp(packageName)) return
-        applyExtraPolicy(policy, d, admin)
-        // インストール制限
-        try {
-            if (policy.optBoolean("install_restricted", false)) {
-                d.addUserRestriction(admin, UserManager.DISALLOW_INSTALL_APPS)
-            } else {
-                d.clearUserRestriction(admin, UserManager.DISALLOW_INSTALL_APPS)
-            }
-        } catch (e: Exception) { }
-        // アプリ起動ブロック。同じリストで、AccessibilityServiceが動いて
-        // いればブロック画面（オーバーレイ）で弾き、動いていなければ
-        // 従来のsuspendで起動自体を止める（フォールバック）。
-        try {
-            ensureAccessibilityEnabled(this)
-            // Android設定アプリのTOTP保護ポリシーを保存する。
-            // 実際に効くのはTOTP登録済みのときだけ（settingsTotpProtected参照）。
-            Prefs.get(this).edit()
-                .putBoolean("settings_totp_protected",
-                    policy.optBoolean("settings_totp_protected", false))
-                .apply()
-            val blocked = mutableSetOf<String>()
-            val arr = policy.optJSONArray("blocked_packages") ?: JSONArray()
-            for (i in 0 until arr.length()) blocked.add(arr.optString(i))
-            // 保護ON＋TOTP登録済みなら設定アプリもブロック画面の対象に足す
-            if (settingsTotpProtected(this)) blocked.add(SETTINGS_PKG)
-            blocked.remove(packageName)
-            blocked.removeAll { isExemptPackage(this, it) }
-            val prev = Prefs.get(this).getStringSet("blocked", emptySet()) ?: emptySet()
-            if (BlockAccessibilityService.running) {
-                // ブロック画面で弾くのでsuspendは外す（前面検知のため）
-                val toUnblock = (prev + blocked)
-                    .filter { isInstalled(it) }.toTypedArray()
-                if (toUnblock.isNotEmpty())
-                    d.setPackagesSuspended(admin, toUnblock, false)
-            } else {
-                // 設定アプリはsuspendしない（起動自体を止めるとTOTP一時解除が
-                // 使えず締め出しになるため）。ブロック画面が無い間は開けてしまうが、
-                // サービス復帰で再び保護される。念のためsuspendも外しておく。
-                val toBlock = blocked.filter { it != SETTINGS_PKG && isInstalled(it) }
-                    .toTypedArray()
-                val toUnblock = (prev.filter { it !in blocked && isInstalled(it) } +
-                    listOf(SETTINGS_PKG).filter { isInstalled(it) })
-                    .distinct().toTypedArray()
-                if (toBlock.isNotEmpty()) d.setPackagesSuspended(admin, toBlock, true)
-                if (toUnblock.isNotEmpty())
-                    d.setPackagesSuspended(admin, toUnblock, false)
-            }
-            Prefs.get(this).edit().putStringSet("blocked", blocked).apply()
-        } catch (e: Exception) {
-            Log.w("RedmiMDM", "applyPolicy block failed", e)
-        }
-    }
-
-    // 管理画面の各種トグル。全部try/catchで、失敗しても他に影響させない。
-    private fun applyExtraPolicy(policy: JSONObject, d: DevicePolicyManager,
-                                 admin: ComponentName) {
-        fun bool(key: String) = policy.optBoolean(key, false)
-        try { d.setCameraDisabled(admin, bool("camera_disabled")) } catch (e: Exception) { }
-        try { d.setScreenCaptureDisabled(admin, bool("screen_capture_disabled")) } catch (e: Exception) { }
-        try { d.setStatusBarDisabled(admin, bool("status_bar_disabled")) } catch (e: Exception) { }
-        try { d.setKeyguardDisabled(admin, bool("keyguard_disabled")) } catch (e: Exception) { }
-        try {
-            if (Build.VERSION.SDK_INT >= 28)
-                d.setLocationEnabled(admin, !bool("location_disabled"))
-        } catch (e: Exception) { }
-        // ユーザー制限系
-        val restrictions = mapOf(
-            "disallow_factory_reset" to UserManager.DISALLOW_FACTORY_RESET,
-            "disallow_safe_boot" to UserManager.DISALLOW_SAFE_BOOT,
-            "disallow_debugging" to UserManager.DISALLOW_DEBUGGING_FEATURES,
-            "disallow_unknown_sources" to UserManager.DISALLOW_INSTALL_UNKNOWN_SOURCES,
-            "disallow_vpn_config" to UserManager.DISALLOW_CONFIG_VPN,
-            "disallow_modify_accounts" to UserManager.DISALLOW_MODIFY_ACCOUNTS,
-            "disallow_add_user" to UserManager.DISALLOW_ADD_USER,
-            "disallow_bluetooth" to UserManager.DISALLOW_BLUETOOTH,
-            "disallow_usb_file_transfer" to UserManager.DISALLOW_USB_FILE_TRANSFER,
-            "disallow_uninstall_apps" to UserManager.DISALLOW_UNINSTALL_APPS)
-        for ((key, restriction) in restrictions) {
-            try {
-                if (bool(key)) d.addUserRestriction(admin, restriction)
-                else d.clearUserRestriction(admin, restriction)
-            } catch (e: Exception) { }
-        }
-        // 自動ロックまでの時間（秒、0で無効）
-        try {
-            val sec = policy.optLong("max_time_to_lock_sec", 0)
-            d.setMaximumTimeToLock(admin, if (sec > 0) sec * 1000 else 0)
-        } catch (e: Exception) { }
-        // 常時接続VPN（空文字で解除）。間違ったパッケージ名だと通信が止まるため
-        // インストール済みの場合のみ設定する。
-        try {
-            val vpnPkg = policy.optString("always_on_vpn_package", "").trim()
-            val current = d.getAlwaysOnVpnPackage(admin)
-            if (vpnPkg.isEmpty()) {
-                if (current != null) d.setAlwaysOnVpnPackage(admin, null, false)
-            } else if (isInstalled(vpnPkg)) {
-                d.setAlwaysOnVpnPackage(admin, vpnPkg,
-                    bool("always_on_vpn_lockdown"))
-            }
-        } catch (e: Exception) { Log.w("RedmiMDM", "always-on vpn failed", e) }
-        // 自アプリのアンインストール禁止（常時）
-        try { d.setUninstallBlocked(admin, packageName, true) } catch (e: Exception) { }
-    }
-
-    private fun isInstalled(pkg: String): Boolean = try {
-        packageManager.getPackageInfo(pkg, 0); true
-    } catch (e: PackageManager.NameNotFoundException) { false }
 
     private fun currentLocation(): Location? {
         if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
@@ -1347,6 +1883,13 @@ class MdmService : Service() {
         body.put("temp_unlock_pkg", prefs.getString("temp_unlock_pkg", "") ?: "")
         body.put("temp_unlock_at", prefs.getLong("temp_unlock_at", 0L))
         body.put("temp_unlock_until", prefs.getLong("temp_unlock_until", 0L))
+        // 緊急用の一時完全制限解除の状態
+        body.put("full_unlock_active", FullUnlock.isActive(this))
+        body.put("full_unlock_until", FullUnlock.until(this))
+        body.put("full_unlock_started_at",
+            prefs.getLong("full_unlock_started_at", 0L))
+        body.put("full_unlock_source",
+            prefs.getString("full_unlock_source", "") ?: "")
         // アプリ強制インストール／アンインストールの直近結果
         body.put("install_result_pkg", prefs.getString("install_result_pkg", "") ?: "")
         body.put("install_result", prefs.getString("install_result", "") ?: "")
