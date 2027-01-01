@@ -725,7 +725,7 @@ async function refresh(){
       (s.policy.settings_deny_patterns||[]).join('\n');
     blockedSet=new Set(s.policy.blocked_packages||[]);
     const known=new Set(allApps.map(a=>a.pkg));
-    $('blocked_extra').value=[...blockedSet].filter(p=>!known.has(p)).join('\\n');
+    $('blocked_extra').value=[...blockedSet].filter(p=>!known.has(p)).join('\n');
   }
   renderApps();
 }
@@ -929,7 +929,7 @@ async function cmd(c,text){
 }
 async function savePolicy(){
   renderApps();
-  const extra=$('blocked_extra').value.split('\\n').map(x=>x.trim()).filter(Boolean);
+  const extra=$('blocked_extra').value.split('\n').map(x=>x.trim()).filter(Boolean);
   const body={blocked_packages:[...new Set([...blockedSet,...extra])],
     location_interval_sec:parseInt($('location_interval_sec').value)||300,
     max_time_to_lock_sec:parseInt($('max_time_to_lock_sec').value)||0,
