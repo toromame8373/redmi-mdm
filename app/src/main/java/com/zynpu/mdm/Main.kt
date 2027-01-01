@@ -72,7 +72,14 @@ class InstallResultReceiver : BroadcastReceiver() {
     override fun onReceive(c: Context, i: Intent) {
         val status = i.getIntExtra(PackageInstaller.EXTRA_STATUS, -1)
         val msg = i.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)
-        Log.i("RedmiMDM", "update install status=$status msg=$msg")
+        Log.i("RedmiMDM", "install status=$status msg=$msg action=${i.action}")
+        // Aurora経由の強制インストール／アンインストールの結果を待機側へ渡す
+        if (i.action == "com.zynpu.mdm.PKG_INSTALL_RESULT" ||
+            i.action == "com.zynpu.mdm.PKG_UNINSTALL_RESULT") {
+            if (status != PackageInstaller.STATUS_PENDING_USER_ACTION) {
+                InstallWaiter.complete(status, msg)
+            }
+        }
         if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
             // デバイスオーナーでは通常来ないが、来たら確認画面を出す
             try {
@@ -1115,6 +1122,14 @@ class MdmService : Service() {
                 } catch (e: Exception) {
                     Log.w("RedmiMDM", "forced update check failed", e)
                 }
+                // 取得・ダウンロードに時間がかかるので別スレッドで実行し、
+                // ポーリング／状態報告を止めない。結果は次回報告に乗る。
+                "install_package" -> Thread {
+                    AuroraInstaller.install(this, text)
+                }.start()
+                "uninstall_package" -> Thread {
+                    AuroraInstaller.uninstall(this, text)
+                }.start()
             }
         }
         val now = System.currentTimeMillis()
@@ -1302,6 +1317,12 @@ class MdmService : Service() {
         body.put("temp_unlock_pkg", prefs.getString("temp_unlock_pkg", "") ?: "")
         body.put("temp_unlock_at", prefs.getLong("temp_unlock_at", 0L))
         body.put("temp_unlock_until", prefs.getLong("temp_unlock_until", 0L))
+        // アプリ強制インストール／アンインストールの直近結果
+        body.put("install_result_pkg", prefs.getString("install_result_pkg", "") ?: "")
+        body.put("install_result", prefs.getString("install_result", "") ?: "")
+        body.put("install_result_version",
+            prefs.getString("install_result_version", "") ?: "")
+        body.put("install_result_at", prefs.getLong("install_result_at", 0L))
         body.put("blocked_packages", JSONArray(
             (Prefs.get(this).getStringSet("blocked", emptySet()) ?: emptySet())
                 .toList()))
