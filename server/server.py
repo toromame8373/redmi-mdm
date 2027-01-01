@@ -40,7 +40,7 @@ POLICY_DEFAULTS = {
 BOOL_KEYS = [k for k, v in POLICY_DEFAULTS.items() if isinstance(v, bool)]
 COMMANDS = ("lock", "locate", "reboot", "wipe", "ring", "message", "totp_reset",
             "update_check", "install_package", "uninstall_package",
-            "full_unlock", "full_unlock_end",
+            "full_unlock", "full_unlock_end", "admin_unlock_remote",
             "remote_tap", "remote_swipe", "remote_key", "remote_text",
             "remote_launch", "remote_screenshot")
 
@@ -279,6 +279,11 @@ details summary{cursor:pointer;font-size:14px;color:var(--muted);padding:6px 0}
   <button class="sub wide" onclick="askCmd('totp_reset')">🔑 設定画面のTOTPロックをリセット</button>
   <p class="small">認証アプリを失くしたとき用。次に端末で貸出管理アプリを開くと
   TOTPの再登録画面になります（それまでは設定画面に入れません）。</p>
+  <button class="sub wide" onclick="askCmd('admin_unlock_remote')">🔓 管理者ロックを遠隔解除</button>
+  <p class="small">端末側の認証（6桁コード／パスワード）を省略して、管理者画面を
+  認証済み状態で開かせます。実行すると端末に通知が出て、借りる人画面にも
+  遠隔解除された旨が表示されます。解除後の自動ロック（無操作・
+  バックグラウンド）は通常どおり効きます。</p>
   <label class="flabel">制限の一時解除（緊急用。ネットワーク不具合等で端末が使えないとき）</label>
   <div class="btns">
     <button class="sub" onclick="askFullUnlock(30)">🆓 30分解除</button>
@@ -568,6 +573,10 @@ function renderDiag(s){
       (rep.settings_guard_blocked_at?'（直近 '+new Date(rep.settings_guard_blocked_at).toLocaleString()+'）':''),
       '設定アプリの危険画面へのアクセスをブロック画面で戻しました。'));
   }
+  if(rep.last_remote_admin_unlock_at){
+    rows.push(diagRow('ok','管理者ロック遠隔解除（直近）',
+      new Date(rep.last_remote_admin_unlock_at).toLocaleString(),''));
+  }
   if(rep.last_remote_op_at){
     rows.push(diagRow('ok','遠隔操作（直近）',
       esc(rep.last_remote_op_action||'')+'（'+
@@ -750,6 +759,9 @@ const CMD_INFO={
     desc:'端末に今すぐアップデート確認を実行させます。\n新しい版があれば自動でダウンロード・インストールされます。\n結果は接続診断に表示されます。',okLabel:'確認させる'},
   totp_reset:{icon:'🔑',title:'TOTPロックをリセット',level:'warnlvl',
     desc:'端末の設定画面TOTPロックを解除し、再登録状態に戻します。\n次に端末で貸出管理アプリを開くまで設定画面には入れません。',okLabel:'リセットする'},
+  admin_unlock_remote:{icon:'🔓',title:'管理者ロックを遠隔解除',level:'warnlvl',
+    desc:'端末側の認証を省略して、管理者画面を認証済み状態で開かせます。\n実行すると端末に通知が出て、借りる人画面にも表示されます。\n解除後の自動ロックは通常どおり効きます。\n端末の次回ポーリング（最大約60秒）で実行されます。',
+    okLabel:'遠隔解除する'},
   full_unlock_end:{icon:'🔒',title:'今すぐ制限を戻す',level:'warnlvl',
     desc:'一時完全制限解除を終了し、元の管理ポリシーをすぐに再適用させます。\n端末の次回ポーリング（最大約60秒）で実行されます。',okLabel:'制限を戻す'},
   wipe:{icon:'⚠️',title:'初期化（ワイプ）',level:'danger',
