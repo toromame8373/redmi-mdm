@@ -1,0 +1,7 @@
+debug.keystore
+config.json
+state.json
+build/
+tools/
+*.apk
+*.idsig
