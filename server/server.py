@@ -34,6 +34,13 @@ POLICY_DEFAULTS = {
     "always_on_vpn_lockdown": False,
     "settings_totp_protected": False,
     "settings_guard": True,
+    # 設定アプリ許可リスト方式（v0.5.7以降）: 認証なしで使えるカテゴリ
+    "settings_allowlist": ["wifi", "bluetooth", "sound", "display",
+                           "wallpaper", "notification", "battery",
+                           "datetime", "language", "apps_view",
+                           "app_info", "connected"],
+    "settings_allow_patterns": [],
+    "settings_deny_patterns": [],
     "admin_password_salt": "",
     "admin_password_hash": "",
 }
@@ -384,6 +391,17 @@ details summary{cursor:pointer;font-size:14px;color:var(--muted);padding:6px 0}
   消されないため）。未インストールでも指定でき、導入後に自動で効きます。
   削除したいときは先にここから外して保存してください。
   一時完全制限解除中は外れます。</p>
+  <label class="flabel">設定アプリで認証なしに使える画面（許可リスト方式）</label>
+  <div id="settings_allowlist"></div>
+  <p class="small">チェックした画面は借りる人がそのまま使えます（Wi-Fi・Bluetooth・
+  音量・画面・壁紙・通知等）。ユーザー補助・デバイス管理・開発者向け・
+  セキュリティ・アカウント・リセット等の危険画面と、判定できない画面は
+  認証（6桁コード／管理パスワード）で守られ、認証後は10分間使えます。
+  上の「設定アプリ保護（許可リスト方式）」がONのときに効きます。</p>
+  <label class="flabel">追加で許可する画面パターン（1行1件、クラス名・タイトルの部分一致）</label>
+  <textarea id="settings_allow_patterns" rows="2"></textarea>
+  <label class="flabel">追加で禁止する画面パターン（1行1件、許可より優先）</label>
+  <textarea id="settings_deny_patterns" rows="2"></textarea>
   <label class="flabel">常時接続VPNパッケージ名（空で解除。例 com.tailscale.ipn）</label>
   <input id="always_on_vpn_package" type="text">
   <p class="small">常時接続VPNは、インストール済みのパッケージ名でないと端末側で無視されます。
@@ -428,12 +446,21 @@ const POLICY_LABELS=[
 ["disallow_usb_file_transfer","USBファイル転送禁止"],
 ["disallow_uninstall_apps","アプリのアンインストール禁止"],
 ["always_on_vpn_lockdown","VPNが切れたら通信を遮断（ロックダウン）"],
-["settings_totp_protected","Android設定アプリをTOTPで保護（開くときに6桁コード、10分一時解除。TOTP未登録時は効きません）"],
-["settings_guard","設定アプリ保護・あんしんフィルター方式（設定アプリ全体＋ユーザー補助等の危険画面を認証保護。既定ON、TOTP未登録時は効きません）"]];
+["settings_totp_protected","Android設定アプリ全体を認証保護（旧方式。開くときに認証、10分一時解除）"],
+["settings_guard","設定アプリ保護・許可リスト方式（Wi-Fi等の通常画面はそのまま、危険画面だけ認証。既定ON、認証未設定時は効きません）"]];
 const BOOLS=POLICY_LABELS.map(p=>p[0]);
 $('policies').innerHTML=POLICY_LABELS.map(([k,label])=>
   '<label class="switch-row"><span class="txt">'+label+'</span>'+
   '<span class="switch"><input type="checkbox" id="'+k+'"><i></i></span></label>').join('');
+const SETTINGS_CATS=[["wifi","Wi-Fi・テザリング"],["bluetooth","Bluetooth"],
+["sound","音量・サウンド"],["display","画面・明るさ"],["wallpaper","壁紙・テーマ"],
+["notification","通知"],["battery","バッテリー"],["storage","ストレージ"],
+["datetime","日付と時刻"],["language","言語・キーボード"],
+["apps_view","アプリ一覧"],["app_info","アプリ情報（通常表示）"],
+["connected","接続済みデバイス・印刷・NFC"],["home","ホームアプリ・デフォルトアプリ"]];
+$('settings_allowlist').innerHTML=SETTINGS_CATS.map(([k,label])=>
+  '<label class="switch-row"><span class="txt">'+label+'</span>'+
+  '<span class="switch"><input type="checkbox" id="allow_'+k+'"><i></i></span></label>').join('');
 let allApps=[], blockedSet=new Set(), policyLoaded=false, toastTimer=null;
 $('tok').value=localStorage.getItem('admin_token')||'';
 function toast(t){const el=$('toast');el.textContent=t;el.classList.add('show');
@@ -690,6 +717,12 @@ async function refresh(){
     $('always_on_vpn_package').value=s.policy.always_on_vpn_package||'';
     $('uninstall_blocked_packages').value=
       (s.policy.uninstall_blocked_packages||[]).join('\n');
+    const allow=new Set(s.policy.settings_allowlist||[]);
+    for(const [k] of SETTINGS_CATS)$('allow_'+k).checked=allow.has(k);
+    $('settings_allow_patterns').value=
+      (s.policy.settings_allow_patterns||[]).join('\n');
+    $('settings_deny_patterns').value=
+      (s.policy.settings_deny_patterns||[]).join('\n');
     blockedSet=new Set(s.policy.blocked_packages||[]);
     const known=new Set(allApps.map(a=>a.pkg));
     $('blocked_extra').value=[...blockedSet].filter(p=>!known.has(p)).join('\\n');
@@ -902,6 +935,12 @@ async function savePolicy(){
     max_time_to_lock_sec:parseInt($('max_time_to_lock_sec').value)||0,
     always_on_vpn_package:$('always_on_vpn_package').value.trim(),
     uninstall_blocked_packages:$('uninstall_blocked_packages').value
+      .split('\n').map(x=>x.trim()).filter(Boolean),
+    settings_allowlist:SETTINGS_CATS.map(([k])=>k)
+      .filter(k=>$('allow_'+k).checked),
+    settings_allow_patterns:$('settings_allow_patterns').value
+      .split('\n').map(x=>x.trim()).filter(Boolean),
+    settings_deny_patterns:$('settings_deny_patterns').value
       .split('\n').map(x=>x.trim()).filter(Boolean)};
   for(const k of BOOLS)body[k]=$(k).checked;
   try{
@@ -1168,6 +1207,14 @@ class Handler(BaseHTTPRequestHandler):
                     str(x).strip() for x in
                     body.get("uninstall_blocked_packages", [])
                     if str(x).strip()]
+            for k in ("settings_allowlist", "settings_allow_patterns",
+                      "settings_deny_patterns"):
+                if k in body:
+                    policy[k] = [str(x).strip()[:200] for x in
+                                 body.get(k, []) if str(x).strip()]
+                else:
+                    policy[k] = STATE["policy"].get(
+                        k, POLICY_DEFAULTS[k])
             for k in BOOL_KEYS:
                 policy[k] = bool(body.get(k, False))
             policy["location_interval_sec"] = max(
