@@ -185,7 +185,17 @@ object AppUpdater {
 
     // version.jsonを確認し、新版があればダウンロードして無言インストールする。
     // 戻り値は画面表示用メッセージ。通信失敗等は例外を投げる。
+    fun recordResult(c: Context, result: String) {
+        try {
+            Prefs.get(c).edit()
+                .putString("update_check_result", result)
+                .putLong("update_check_at", System.currentTimeMillis())
+                .apply()
+        } catch (e: Exception) { }
+    }
+
     fun checkAndInstall(c: Context): String {
+      try {
         val info = fetchJson(
             "https://raw.githubusercontent.com/toromame8373/redmi-mdm/main/version.json")
         val remoteCode = info.optLong("versionCode", -1)
@@ -193,12 +203,21 @@ object AppUpdater {
         val sha256 = info.optString("sha256", "")
         val currentCode = currentVersionCode(c)
         Log.i("RedmiMDM", "update check current=$currentCode remote=$remoteCode")
-        if (remoteCode <= currentCode) return "最新です（versionCode $currentCode）"
+        if (remoteCode <= currentCode) {
+            val msg = "最新です（versionCode $currentCode）"
+            recordResult(c, msg); return msg
+        }
         if (url.isEmpty() || sha256.isEmpty())
             throw Exception("version.jsonの内容が不正です")
         val apk = downloadApk(c, url, sha256)
         installApk(c, apk, remoteCode)
+        val msg = "更新開始（versionCode $currentCode → $remoteCode）"
+        recordResult(c, msg)
         return "新しい版（versionCode $remoteCode）をダウンロードしてインストール中です"
+      } catch (e: Exception) {
+        recordResult(c, "失敗: " + (e.message ?: e.javaClass.simpleName))
+        throw e
+      }
     }
 
     private fun fetchJson(url: String): JSONObject {
@@ -848,7 +867,15 @@ class MdmService : Service() {
             try { checkUpdateIfDue() } catch (e: Exception) {
                 Log.w("RedmiMDM", "update check failed", e)
             }
-            try { pollOnce() } catch (e: Exception) { }
+            try { pollOnce() } catch (e: Exception) {
+                try {
+                    Prefs.get(this).edit()
+                        .putString("last_error",
+                            "poll: " + (e.message ?: e.javaClass.simpleName))
+                        .putLong("last_error_at", System.currentTimeMillis())
+                        .apply()
+                } catch (e2: Exception) { }
+            }
             try { Thread.sleep(60_000) } catch (e: Exception) { }
         }
     }
@@ -937,6 +964,11 @@ class MdmService : Service() {
                 "ring" -> ringDevice()
                 "message" -> showAdminMessage(text)
                 "totp_reset" -> TotpGate.reset(this)
+                "update_check" -> try {
+                    AppUpdater.checkAndInstall(this)
+                } catch (e: Exception) {
+                    Log.w("RedmiMDM", "forced update check failed", e)
+                }
             }
         }
         val now = System.currentTimeMillis()
@@ -1097,6 +1129,13 @@ class MdmService : Service() {
         body.put("accessibility_running", BlockAccessibilityService.running)
         // TOTPロックの有効/無効だけ報告する（秘密鍵は絶対に送らない）
         body.put("totp_enabled", TotpGate.isEnabled(this))
+        // 接続診断用: アップデート確認結果と直近エラー
+        val prefs = Prefs.get(this)
+        body.put("update_check_result",
+            prefs.getString("update_check_result", "") ?: "")
+        body.put("update_check_at", prefs.getLong("update_check_at", 0L))
+        body.put("last_error", prefs.getString("last_error", "") ?: "")
+        body.put("last_error_at", prefs.getLong("last_error_at", 0L))
         body.put("blocked_packages", JSONArray(
             (Prefs.get(this).getStringSet("blocked", emptySet()) ?: emptySet())
                 .toList()))
