@@ -584,12 +584,147 @@ object Failsafe {
     }
 }
 
-// 緊急用の一時完全制限解除（FullUnlock）中は無効。
+// 設定アプリ全体を認証保護するか（旧方式、ポリシーで明示ONのときだけ）。
+// 既定はOFFで、下の許可リスト方式（settings_guard）が既定の守り方。
+// 緊急用の一時完全制限解除（FullUnlock）・フェイルセーフ中は無効。
+// 認証手段（TOTP登録済み、または管理パスワード設定済み）が無いときも
+// 締め出し防止のため無効。
+fun settingsAuthAvailable(c: Context): Boolean =
+    TotpGate.isEnabled(c) || AdminPassword.isSet(c)
+
 fun settingsTotpProtected(c: Context): Boolean =
-    (Prefs.get(c).getBoolean("settings_totp_protected", false) ||
-        Prefs.get(c).getBoolean("settings_guard", true)) &&
-        TotpGate.isEnabled(c) && !FullUnlock.isActive(c) &&
+    Prefs.get(c).getBoolean("settings_totp_protected", false) &&
+        settingsAuthAvailable(c) && !FullUnlock.isActive(c) &&
         !Failsafe.isActive(c)
+
+// 設定アプリの許可リスト方式ガード（v0.5.7以降、あんしんフィルター方式）。
+// あんしんフィルターは設定アプリの一部メニューだけを制限し、
+// パスワード入力で一時解除、ホームに戻ると再ロックする方式。
+// ここでも同じ考え方で、貸した先の人が普通使う画面（Wi-Fi・Bluetooth・
+// 音量・画面・壁紙・通知等）は認証なしで使え、危険な画面
+// （ユーザー補助・デバイス管理・開発者向け・セキュリティ・アカウント・
+// リセット・アプリ削除まわり等）だけ認証（TOTP／バックアップコード／
+// 管理パスワード）で守る。認証を通すと設定アプリ全体が10分間使え、
+// 期限切れで再びガードがかかる（TempUnlock）。
+// 許可カテゴリと追加パターンは管理画面ポリシーで変更できる。
+object SettingsGuard {
+    // カテゴリキー -> 画面クラス名／タイトルに含まれる文字列（小文字）
+    val CATEGORIES: Map<String, List<String>> = linkedMapOf(
+        "wifi" to listOf("wifi", "wi-fi", "wlan", "hotspot", "tether",
+            "wi-fi設定", "wifi設定", "テザリング"),
+        "bluetooth" to listOf("bluetooth", "bluetooth設定"),
+        "sound" to listOf("soundsettings", "volumesettings", "audio",
+            "サウンド", "音量", "着信音"),
+        "display" to listOf("displaysettings", "brightness", "darkmode",
+            "画面表示", "明るさ", "ダークモード", "文字サイズ",
+            "fontsettings", "fontsizesettings"),
+        "wallpaper" to listOf("wallpaper", "壁紙", "theme", "テーマ"),
+        "notification" to listOf("notificationsettings",
+            "appnotificationsettings", "notification", "通知"),
+        "battery" to listOf("batterysettings", "powerusage", "battery",
+            "バッテリー", "電池"),
+        "storage" to listOf("storagesettings", "storage", "ストレージ"),
+        "datetime" to listOf("datetime", "datesettings", "日付と時刻"),
+        "language" to listOf("localesettings", "languagesettings",
+            "inputmethod", "keyboard", "言語", "キーボード", "文字入力"),
+        "apps_view" to listOf("manageapplications", "applist",
+            "installedapps", "アプリ一覧"),
+        "app_info" to listOf("appinfo", "installedappdetails",
+            "アプリ情報"),
+        "connected" to listOf("connecteddevice", "castsettings",
+            "printsettings", "nfc", "接続済みのデバイス", "印刷"),
+        "home" to listOf("homesettings", "defaultapps", "launcher",
+            "ホームアプリ", "デフォルトのアプリ"))
+
+    val DEFAULT_ALLOWED = listOf("wifi", "bluetooth", "sound", "display",
+        "wallpaper", "notification", "battery", "datetime", "language",
+        "apps_view", "app_info", "connected")
+
+    // 常に守る画面（許可カテゴリより優先）。クラス名／タイトルの部分一致。
+    val DANGEROUS = listOf(
+        "accessibility", "ユーザー補助",
+        "deviceadmin", "デバイス管理",
+        "developmentsettings", "developeroptions", "開発者向け",
+        "securitysettings", "セキュリティ",
+        "credential", "証明書",
+        "lockscreen", "screenlock", "passwordsettings", "biometric",
+        "fingerprint", "facesettings", "画面ロック", "指紋", "顔認証",
+        "accountsettings", "manageaccounts", "addaccount",
+        "パスワードとアカウント", "アカウントを追加",
+        "resetdashboard", "factoryreset", "リセット",
+        "vpnsettings", "privatedns", "プライベートdns",
+        "usersettings", "multiuser", "ユーザー設定",
+        "unknownsources", "installunknown", "提供元不明",
+        "specialappaccess", "appops", "usageaccess", "使用状況へのアクセス",
+        "notificationlistener", "通知へのアクセス",
+        "overlaysettings", "他のアプリの上に重ねて表示",
+        "modify/system", "システム設定の変更",
+        "locationsettings", "位置情報設定",
+        "backupsettings", "バックアップ",
+        "systemupdate", "ソフトウェア更新", "システムアップデート",
+        "aboutphone", "端末情報", "デバイス情報",
+        "simsettings", "esim", "simカード",
+        "mobilenetwork", "モバイルネットワーク",
+        "datausagesettings", "データ使用量",
+        "permissioncontroller", "permissionssettings", "権限",
+        "enterprise", "managedprofile", "仕事用プロファイル",
+        "findmydevice", "デバイスを探す",
+        "emergencysettings", "sos")
+
+    // 設定アプリのトップ（一覧）画面は常に通す。危険な項目へ進んだ
+    // 時点でその画面が判定される。
+    val HOME_PATTERNS = listOf("settingshomepage", "mainsettings",
+        "miuisettings", "settingsactivity", "dashboardsettings",
+        "settings\$settingsactivity", "com.android.settings.settings")
+
+    fun isEnabled(c: Context): Boolean =
+        Prefs.get(c).getBoolean("settings_guard", true) &&
+            settingsAuthAvailable(c) && !FullUnlock.isActive(c) &&
+            !Failsafe.isActive(c)
+
+    fun allowedCategories(c: Context): Set<String> {
+        val stored = Prefs.get(c).getStringSet("settings_allowlist", null)
+        return stored ?: DEFAULT_ALLOWED.toSet()
+    }
+
+    private fun patterns(c: Context, key: String): List<String> =
+        (Prefs.get(c).getStringSet(key, emptySet()) ?: emptySet())
+            .map { it.trim().lowercase() }.filter { it.isNotEmpty() }
+
+    // true = 認証なしで通してよい画面、false = 認証で守る画面。
+    // 判定できない画面は守る側に倒す（許可リスト方式）。
+    fun isAllowedScreen(c: Context, className: String,
+                        title: String): Boolean {
+        val hay = (className + " " + title).lowercase()
+        // 管理画面で追加した禁止パターンが最優先
+        if (patterns(c, "settings_deny_patterns").any { hay.contains(it) })
+            return false
+        // 危険画面は許可カテゴリより優先（app_info許可時も
+        // 削除・権限等の画面はクラス名が違えばここで止まる）
+        val appInfoAllowed = "app_info" in allowedCategories(c)
+        for (d in DANGEROUS) {
+            if (hay.contains(d)) {
+                // アプリ情報の通常表示だけは許可カテゴリに従う
+                if (appInfoAllowed &&
+                    (hay.contains("appinfo") ||
+                        hay.contains("installedappdetails")) &&
+                    !hay.contains("permission") &&
+                    !hay.contains("accessibility") &&
+                    !hay.contains("deviceadmin")) continue
+                return false
+            }
+        }
+        if (HOME_PATTERNS.any { hay.contains(it) }) return true
+        // 管理画面で追加した許可パターン
+        if (patterns(c, "settings_allow_patterns").any { hay.contains(it) })
+            return true
+        val allowed = allowedCategories(c)
+        for ((cat, pats) in CATEGORIES) {
+            if (cat in allowed && pats.any { hay.contains(it) }) return true
+        }
+        return false
+    }
+}
 
 // ブロック対象にされても絶対に弾かないパッケージ（自アプリ・電話・
 // システムUI・ランチャー等）。誤って入れられても端末が使えなくならないため。
@@ -765,6 +900,16 @@ fun reapplyStoredPolicy(c: Context) {
     catch (e: Exception) { Log.w("RedmiMDM", "reapplyStoredPolicy failed", e) }
 }
 
+fun jsonStringSet(arr: JSONArray?): Set<String>? {
+    if (arr == null) return null
+    val out = mutableSetOf<String>()
+    for (i in 0 until arr.length()) {
+        val v = arr.optString(i).trim()
+        if (v.isNotEmpty()) out.add(v)
+    }
+    return out
+}
+
 fun applyPolicy(c: Context, policy: JSONObject) {
     // ネットワーク不通時の復帰用に直近ポリシーを保存しておく
     try {
@@ -774,6 +919,15 @@ fun applyPolicy(c: Context, policy: JSONObject) {
                 policy.optBoolean("settings_totp_protected", false))
             .putBoolean("settings_guard",
                 policy.optBoolean("settings_guard", true))
+            .putStringSet("settings_allowlist",
+                jsonStringSet(policy.optJSONArray("settings_allowlist"))
+                    ?: SettingsGuard.DEFAULT_ALLOWED.toSet())
+            .putStringSet("settings_allow_patterns",
+                jsonStringSet(policy.optJSONArray("settings_allow_patterns"))
+                    ?: emptySet())
+            .putStringSet("settings_deny_patterns",
+                jsonStringSet(policy.optJSONArray("settings_deny_patterns"))
+                    ?: emptySet())
             .putString("admin_password_salt",
                 policy.optString("admin_password_salt", ""))
             .putString("admin_password_hash",
@@ -805,7 +959,9 @@ fun applyPolicy(c: Context, policy: JSONObject) {
         val blocked = mutableSetOf<String>()
         val arr = policy.optJSONArray("blocked_packages") ?: JSONArray()
         for (i in 0 until arr.length()) blocked.add(arr.optString(i))
-        // 保護ON＋TOTP登録済みなら設定アプリもブロック画面の対象に足す
+        // 全体保護ONのときだけ設定アプリ全体をブロック対象に足す。
+        // 許可リスト方式（settings_guard）では画面単位で判定するので
+        // ここには足さない（Wi-Fi等の通常画面を使えるようにするため）。
         if (settingsTotpProtected(c)) blocked.add(SETTINGS_PKG)
         blocked.remove(c.packageName)
         blocked.removeAll { isExemptPackage(c, it) }
@@ -966,30 +1122,37 @@ class BlockAccessibilityService : AccessibilityService() {
             if (overlay != null) removeOverlay()
             return
         }
-        // 設定アプリの危険な画面（ユーザー補助・デバイス管理・セキュリティ・
-        // アプリ情報・開発者向け等）へ行ったらブロック画面で戻す。
-        // 全体保護（settingsTotpProtected）がOFFでもここは守る。
-        // TOTP未登録時は締め出し防止のため効かせない。
-        // 一時完全制限解除中・TOTP一時解除中は通す。
-        if (pkg == SETTINGS_PKG && TotpGate.isEnabled(this) &&
+        // 設定アプリの許可リスト方式ガード（v0.5.7以降）。
+        // Wi-Fi・Bluetooth・音量等の通常画面は認証なしで通し、
+        // ユーザー補助・デバイス管理・開発者向け等の危険画面と
+        // 判定できない画面だけブロック画面＋認証一時解除で守る。
+        // 全体保護（settings_totp_protected）ONのときは従来どおり
+        // 設定アプリ全体がブロック対象（下のblocked判定）になる。
+        // 一時完全制限解除・フェイルセーフ中は上で抜けている。
+        // 認証を通した後（TempUnlock中）は10分間そのまま使える。
+        if (pkg == SETTINGS_PKG && SettingsGuard.isEnabled(this) &&
+            !settingsTotpProtected(this) &&
             !TempUnlock.isAllowed(SETTINGS_PKG)) {
             val cls = event.className?.toString() ?: ""
-            val dangerous = listOf("Accessibility", "DeviceAdmin",
-                "SecuritySettings", "AppInfo", "InstalledAppDetails",
-                "DevelopmentSettings", "Credential", "VpnSettings",
-                "UserSettings", "ResetDashboard", "FactoryReset",
-                "PrivateDns", "ManageApplications")
-            if (dangerous.any { cls.contains(it, ignoreCase = true) }) {
+            val title = (event.text?.joinToString(" ") ?: "") + " " +
+                (event.contentDescription?.toString() ?: "")
+            if (!SettingsGuard.isAllowedScreen(this, cls, title)) {
+                val now = System.currentTimeMillis()
+                if (overlayPkg == SETTINGS_PKG && now - lastBlockAt < 1000)
+                    return
+                lastBlockAt = now
                 val p = Prefs.get(this)
                 p.edit()
-                    .putLong("settings_guard_blocked_at",
-                        System.currentTimeMillis())
+                    .putLong("settings_guard_blocked_at", now)
                     .putInt("settings_guard_blocked_count",
                         p.getInt("settings_guard_blocked_count", 0) + 1)
+                    .putString("settings_guard_last_class", cls.take(200))
                     .apply()
                 Log.i("RedmiMDM", "settings guard blocked: $cls")
                 showOverlay(SETTINGS_PKG)
                 return
+            } else if (overlay != null && overlayPkg == SETTINGS_PKG) {
+                removeOverlay()
             }
         }
         val blocked = Prefs.get(this).getStringSet("blocked", emptySet())
@@ -1072,8 +1235,10 @@ class BlockAccessibilityService : AccessibilityService() {
             text = "\\n" + appLabel(pkg) + "\\n\\n貸出管理により起動がブロックされています。"
             textSize = 16f; setTextColor(Color.LTGRAY); gravity = Gravity.CENTER
         })
-        if (TotpGate.isEnabled(this)) {
-            // TOTP 6桁コードでこのアプリだけ10分間一時解除できる
+        if (settingsAuthAvailable(this)) {
+            // 6桁コード（TOTP／バックアップコード）または管理パスワードで
+            // このアプリだけ10分間一時解除できる
+            var passwordMode = false
             val status = TextView(this).apply {
                 textSize = 15f; setTextColor(Color.rgb(252, 165, 165))
                 gravity = Gravity.CENTER
@@ -1086,12 +1251,42 @@ class BlockAccessibilityService : AccessibilityService() {
                 setTextColor(Color.WHITE); setHintTextColor(Color.GRAY)
                 visibility = View.GONE
             }
+            val modeButton = Button(this).apply {
+                text = "パスワードで解除"
+                visibility = if (AdminPassword.isSet(
+                        this@BlockAccessibilityService)) View.GONE
+                    else View.GONE
+                setOnClickListener {
+                    passwordMode = !passwordMode
+                    field.text.clear()
+                    if (passwordMode) {
+                        hint = "パスワード"
+                        field.hint = "パスワード"
+                        field.inputType = InputType.TYPE_CLASS_TEXT or
+                            InputType.TYPE_TEXT_VARIATION_PASSWORD
+                        field.filters = arrayOf()
+                        text = "6桁コードで解除"
+                    } else {
+                        field.hint = "6桁コード"
+                        field.inputType = InputType.TYPE_CLASS_NUMBER
+                        field.filters =
+                            arrayOf(InputFilter.LengthFilter(6))
+                        text = "パスワードで解除"
+                    }
+                    field.requestFocus()
+                }
+            }
             val unlockButton = Button(this).apply {
                 text = "一時解除（認証コード）"
                 visibility = View.GONE
                 setOnClickListener {
-                    if (TotpGate.tryUnlock(this@BlockAccessibilityService,
-                            field.text.toString())) {
+                    val ok = if (passwordMode)
+                        TotpGate.tryUnlockPassword(
+                            this@BlockAccessibilityService,
+                            field.text.toString())
+                    else TotpGate.tryUnlock(this@BlockAccessibilityService,
+                            field.text.toString())
+                    if (ok) {
                         TempUnlock.grant(this@BlockAccessibilityService, pkg)
                         Toast.makeText(this@BlockAccessibilityService,
                             "10分間だけ解除しました", Toast.LENGTH_SHORT).show()
@@ -1114,11 +1309,14 @@ class BlockAccessibilityService : AccessibilityService() {
                     visibility = View.GONE
                     field.visibility = View.VISIBLE
                     unlockButton.visibility = View.VISIBLE
+                    if (AdminPassword.isSet(this@BlockAccessibilityService))
+                        modeButton.visibility = View.VISIBLE
                     field.requestFocus()
                 }
             })
             layout.addView(field)
             layout.addView(unlockButton)
+            layout.addView(modeButton)
             layout.addView(status)
         }
         layout.addView(Button(this).apply {
@@ -1493,7 +1691,8 @@ class MainActivity : Activity() {
             "disallow_bluetooth" to "Bluetooth無効化",
             "disallow_usb_file_transfer" to "USBファイル転送禁止",
             "disallow_uninstall_apps" to "アプリのアンインストール禁止",
-            "settings_totp_protected" to "Android設定アプリの認証保護")
+            "settings_totp_protected" to "Android設定アプリ全体の認証保護",
+            "settings_guard" to "設定アプリの危険画面の認証保護（Wi-Fi等は通常使用可）")
         val json = Prefs.get(this).getString("last_policy_json", "") ?: ""
         if (json.isEmpty()) return emptyList()
         val policy = try { JSONObject(json) } catch (e: Exception) {
@@ -2698,6 +2897,11 @@ fun sendStatusReport(c: Context, loc: Location?) {
         prefs.getLong("settings_guard_blocked_at", 0L))
     body.put("settings_guard_blocked_count",
         prefs.getInt("settings_guard_blocked_count", 0))
+    body.put("settings_guard_enabled", SettingsGuard.isEnabled(c))
+    body.put("settings_guard_last_class",
+        prefs.getString("settings_guard_last_class", "") ?: "")
+    body.put("settings_allowlist",
+        JSONArray(SettingsGuard.allowedCategories(c).toList()))
     // フェイルセーフ・クラッシュ記録
     body.put("failsafe_active", Failsafe.isActive(c))
     body.put("failsafe_since", prefs.getLong("failsafe_since", 0L))
