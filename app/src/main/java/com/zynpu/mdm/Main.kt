@@ -368,6 +368,30 @@ fun isExemptPackage(c: Context, pkg: String): Boolean {
     return false
 }
 
+// ブロック画面の一時解除（TOTP 6桁コードで1回だけ許可）。
+// 正しいコードを入れたアプリだけ10分間使え、期限が切れたら再びブロックされる。
+// 解除した事実（パッケージ名・時刻）はPrefsに記録しサーバーへ報告する。
+object TempUnlock {
+    const val ALLOW_MS = 10 * 60 * 1000L
+    @Volatile private var allowPkg: String? = null
+    @Volatile private var allowUntil = 0L
+
+    fun isAllowed(pkg: String): Boolean =
+        pkg == allowPkg && System.currentTimeMillis() < allowUntil
+
+    fun grant(c: Context, pkg: String) {
+        val now = System.currentTimeMillis()
+        allowPkg = pkg
+        allowUntil = now + ALLOW_MS
+        Prefs.get(c).edit()
+            .putString("temp_unlock_pkg", pkg)
+            .putLong("temp_unlock_at", now)
+            .putLong("temp_unlock_until", allowUntil)
+            .apply()
+        Log.i("RedmiMDM", "temp unlock granted: $pkg for ${ALLOW_MS / 60000}min")
+    }
+}
+
 // 制限対象アプリが前面に来たら全画面オーバーレイで覆い、ホームへ追い出す。
 class BlockAccessibilityService : AccessibilityService() {
     companion object { @Volatile var running = false }
@@ -395,6 +419,11 @@ class BlockAccessibilityService : AccessibilityService() {
         val blocked = Prefs.get(this).getStringSet("blocked", emptySet())
             ?: emptySet()
         if (pkg in blocked && !isExemptPackage(this, pkg)) {
+            if (TempUnlock.isAllowed(pkg)) {
+                // 一時解除中はオーバーレイを出さない
+                if (overlay != null) removeOverlay()
+                return
+            }
             val now = System.currentTimeMillis()
             if (overlayPkg == pkg && now - lastBlockAt < 1000) return
             lastBlockAt = now
@@ -435,6 +464,55 @@ class BlockAccessibilityService : AccessibilityService() {
             text = "\\n" + appLabel(pkg) + "\\n\\n貸出管理により起動がブロックされています。"
             textSize = 16f; setTextColor(Color.LTGRAY); gravity = Gravity.CENTER
         })
+        if (TotpGate.isEnabled(this)) {
+            // TOTP 6桁コードでこのアプリだけ10分間一時解除できる
+            val status = TextView(this).apply {
+                textSize = 15f; setTextColor(Color.rgb(252, 165, 165))
+                gravity = Gravity.CENTER
+            }
+            val field = EditText(this).apply {
+                hint = "6桁コード"
+                inputType = InputType.TYPE_CLASS_NUMBER
+                filters = arrayOf(InputFilter.LengthFilter(6))
+                textSize = 24f; gravity = Gravity.CENTER
+                setTextColor(Color.WHITE); setHintTextColor(Color.GRAY)
+                visibility = View.GONE
+            }
+            val unlockButton = Button(this).apply {
+                text = "一時解除（認証コード）"
+                visibility = View.GONE
+                setOnClickListener {
+                    if (TotpGate.tryUnlock(this@BlockAccessibilityService,
+                            field.text.toString())) {
+                        TempUnlock.grant(this@BlockAccessibilityService, pkg)
+                        Toast.makeText(this@BlockAccessibilityService,
+                            "10分間だけ解除しました", Toast.LENGTH_SHORT).show()
+                        removeOverlay()
+                    } else {
+                        field.text.clear()
+                        val remain = TotpGate.cooldownRemainingMs(
+                            this@BlockAccessibilityService)
+                        status.text = if (remain > 0)
+                            "失敗が続いたため待機中です（あと${(remain + 999) / 1000}秒）"
+                        else "コードが違います" +
+                            "（${TotpGate.failCount(this@BlockAccessibilityService)}" +
+                            "/${TotpGate.MAX_FAILS}回失敗）"
+                    }
+                }
+            }
+            layout.addView(Button(this).apply {
+                text = "一時解除"
+                setOnClickListener {
+                    visibility = View.GONE
+                    field.visibility = View.VISIBLE
+                    unlockButton.visibility = View.VISIBLE
+                    field.requestFocus()
+                }
+            })
+            layout.addView(field)
+            layout.addView(unlockButton)
+            layout.addView(status)
+        }
         layout.addView(Button(this).apply {
             text = "ホームに戻る"
             setOnClickListener { goHome() }
@@ -444,7 +522,9 @@ class BlockAccessibilityService : AccessibilityService() {
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-            android.graphics.PixelFormat.OPAQUE)
+            android.graphics.PixelFormat.OPAQUE).apply {
+            softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+        }
         try {
             getSystemService(WindowManager::class.java).addView(layout, params)
             overlay = layout
@@ -494,6 +574,60 @@ class BlockActivity : Activity() {
             text = "このアプリは管理者により制限されています"
             textSize = 22f; setTextColor(Color.WHITE); gravity = Gravity.CENTER
         })
+        if (TotpGate.isEnabled(this) && pkg.isNotEmpty()) {
+            // TOTP 6桁コードでこのアプリだけ10分間一時解除できる
+            val status = TextView(this).apply {
+                textSize = 15f; setTextColor(Color.rgb(252, 165, 165))
+                gravity = Gravity.CENTER
+            }
+            val field = EditText(this).apply {
+                hint = "6桁コード"
+                inputType = InputType.TYPE_CLASS_NUMBER
+                filters = arrayOf(InputFilter.LengthFilter(6))
+                textSize = 24f; gravity = Gravity.CENTER
+                setTextColor(Color.WHITE); setHintTextColor(Color.GRAY)
+                visibility = View.GONE
+            }
+            val unlockButton = Button(this).apply {
+                text = "一時解除（認証コード）"
+                visibility = View.GONE
+                setOnClickListener {
+                    if (TotpGate.tryUnlock(this@BlockActivity,
+                            field.text.toString())) {
+                        TempUnlock.grant(this@BlockActivity, pkg)
+                        Toast.makeText(this@BlockActivity,
+                            "10分間だけ解除しました", Toast.LENGTH_SHORT).show()
+                        // 対象アプリへ戻る
+                        try {
+                            val launch = packageManager
+                                .getLaunchIntentForPackage(pkg)
+                            if (launch != null) startActivity(launch)
+                        } catch (e: Exception) { }
+                        finish()
+                    } else {
+                        field.text.clear()
+                        val remain = TotpGate.cooldownRemainingMs(this@BlockActivity)
+                        status.text = if (remain > 0)
+                            "失敗が続いたため待機中です（あと${(remain + 999) / 1000}秒）"
+                        else "コードが違います" +
+                            "（${TotpGate.failCount(this@BlockActivity)}" +
+                            "/${TotpGate.MAX_FAILS}回失敗）"
+                    }
+                }
+            }
+            layout.addView(Button(this).apply {
+                text = "一時解除"
+                setOnClickListener {
+                    visibility = View.GONE
+                    field.visibility = View.VISIBLE
+                    unlockButton.visibility = View.VISIBLE
+                    field.requestFocus()
+                }
+            })
+            layout.addView(field)
+            layout.addView(unlockButton)
+            layout.addView(status)
+        }
         layout.addView(Button(this).apply {
             text = "ホームに戻る"
             setOnClickListener { goHome() }
@@ -1136,6 +1270,10 @@ class MdmService : Service() {
         body.put("update_check_at", prefs.getLong("update_check_at", 0L))
         body.put("last_error", prefs.getString("last_error", "") ?: "")
         body.put("last_error_at", prefs.getLong("last_error_at", 0L))
+        // ブロック画面の一時解除（直近1件）の記録
+        body.put("temp_unlock_pkg", prefs.getString("temp_unlock_pkg", "") ?: "")
+        body.put("temp_unlock_at", prefs.getLong("temp_unlock_at", 0L))
+        body.put("temp_unlock_until", prefs.getLong("temp_unlock_until", 0L))
         body.put("blocked_packages", JSONArray(
             (Prefs.get(this).getStringSet("blocked", emptySet()) ?: emptySet())
                 .toList()))
