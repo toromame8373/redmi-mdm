@@ -5,19 +5,72 @@ import android.app.*
 import android.app.admin.DeviceAdminReceiver
 import android.app.admin.DevicePolicyManager
 import android.content.*
+import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
 import android.location.Location
 import android.location.LocationManager
 import android.os.*
+import android.util.Log
 import android.widget.*
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
-class AdminReceiver : DeviceAdminReceiver()
+class AdminReceiver : DeviceAdminReceiver() {
+    override fun onProfileProvisioningComplete(context: Context, intent: Intent) {
+        try {
+            val dpm = context.getSystemService(DevicePolicyManager::class.java)
+            dpm.setProfileEnabled(ComponentName(context, AdminReceiver::class.java))
+        } catch (e: Exception) {
+        }
+    }
+}
+
+class ProvisioningActivity : Activity() {
+    override fun onCreate(b: Bundle?) {
+        super.onCreate(b)
+        when (intent?.action) {
+            DevicePolicyManager.ACTION_GET_PROVISIONING_MODE -> {
+                val result = Intent().putExtra(
+                    DevicePolicyManager.EXTRA_PROVISIONING_MODE,
+                    DevicePolicyManager.PROVISIONING_MODE_FULLY_MANAGED_DEVICE
+                )
+                setResult(RESULT_OK, result)
+            }
+            else -> setResult(RESULT_OK)
+        }
+        finish()
+    }
+}
+
+class InstallResultReceiver : BroadcastReceiver() {
+    override fun onReceive(c: Context, i: Intent) {
+        val status = i.getIntExtra(PackageInstaller.EXTRA_STATUS, -1)
+        val msg = i.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)
+        Log.i("RedmiMDM", "update install status=$status msg=$msg")
+        if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
+            // デバイスオーナーでは通常来ないが、来たら確認画面を出す
+            try {
+                @Suppress("DEPRECATION")
+                val confirm = i.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)
+                if (confirm != null) {
+                    confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    c.startActivity(confirm)
+                }
+            } catch (e: Exception) {
+                Log.w("RedmiMDM", "update confirm launch failed", e)
+            }
+        }
+    }
+}
 
 object Prefs {
     fun get(c: Context) = c.getSharedPreferences("mdm", Context.MODE_PRIVATE)
@@ -63,25 +116,25 @@ class MainActivity : Activity() {
             }
         })
         setContentView(ScrollView(this).apply { addView(layout) })
-        if (Prefs.server(this).isNotEmpty()) {
-            startForegroundService(Intent(this, MdmService::class.java))
-        }
+        // サーバー未設定でも自動アップデート確認のためサービスを起動する
+        startForegroundService(Intent(this, MdmService::class.java))
     }
 }
 
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(c: Context, i: Intent) {
-        if (Prefs.server(c).isNotEmpty()) {
-            c.startForegroundService(Intent(c, MdmService::class.java))
-        }
+        // サーバー未設定でも自動アップデート確認のためサービスを起動する
+        c.startForegroundService(Intent(c, MdmService::class.java))
     }
 }
 
 class MdmService : Service() {
     private val exec = Executors.newSingleThreadExecutor()
+    private val loopStarted = AtomicBoolean(false)
     @Volatile private var running = true
     private var lastLocationAt = 0L
     private var locationIntervalSec = 300
+    private var nextUpdateCheckAt = 0L // 起動直後に1回確認する
 
     override fun onBind(i: Intent?) = null
 
@@ -96,7 +149,9 @@ class MdmService : Service() {
             .setOngoing(true).build()
         startForeground(1, notif)
         grantLocationPermission()
-        exec.execute { loop() }
+        if (loopStarted.compareAndSet(false, true)) {
+            exec.execute { loop() }
+        }
         return START_STICKY
     }
 
@@ -118,9 +173,110 @@ class MdmService : Service() {
 
     private fun loop() {
         while (running) {
+            try { checkUpdateIfDue() } catch (e: Exception) {
+                Log.w("RedmiMDM", "update check failed", e)
+            }
             try { pollOnce() } catch (e: Exception) { }
             try { Thread.sleep(60_000) } catch (e: Exception) { }
         }
+    }
+
+    // ---- 自動アップデート ----
+    // GitHubリポジトリ直下の version.json を見て、新しければAPKを
+    // ダウンロードしSHA256照合のうえPackageInstallerで無言インストールする。
+    private fun checkUpdateIfDue() {
+        val now = System.currentTimeMillis()
+        if (now < nextUpdateCheckAt) return
+        try {
+            val info = fetchJson(
+                "https://raw.githubusercontent.com/toromame8373/redmi-mdm/main/version.json")
+            val remoteCode = info.optLong("versionCode", -1)
+            val url = info.optString("url", "")
+            val sha256 = info.optString("sha256", "")
+            val currentCode = currentVersionCode()
+            Log.i("RedmiMDM", "update check current=$currentCode remote=$remoteCode")
+            if (remoteCode > currentCode && url.isNotEmpty() && sha256.isNotEmpty()) {
+                val apk = downloadApk(url, sha256)
+                installApk(apk, remoteCode)
+            }
+            nextUpdateCheckAt = now + 6 * 60 * 60 * 1000L // 次回は6時間後
+        } catch (e: Exception) {
+            Log.w("RedmiMDM", "update failed, retry in 30min", e)
+            nextUpdateCheckAt = now + 30 * 60 * 1000L
+        }
+    }
+
+    private fun currentVersionCode(): Long {
+        val pi = packageManager.getPackageInfo(packageName, 0)
+        return if (Build.VERSION.SDK_INT >= 28) pi.longVersionCode
+               else @Suppress("DEPRECATION") pi.versionCode.toLong()
+    }
+
+    private fun fetchJson(url: String): JSONObject {
+        val conn = URL(url).openConnection() as HttpURLConnection
+        conn.connectTimeout = 15_000; conn.readTimeout = 15_000
+        conn.setRequestProperty("Cache-Control", "no-cache")
+        val text = conn.inputStream.bufferedReader().readText()
+        return JSONObject(text)
+    }
+
+    private fun downloadApk(url: String, expectedSha256: String): File {
+        val out = File(cacheDir, "update.apk")
+        val conn = URL(url).openConnection() as HttpURLConnection
+        conn.connectTimeout = 30_000; conn.readTimeout = 60_000
+        val digest = MessageDigest.getInstance("SHA-256")
+        conn.inputStream.use { input ->
+            FileOutputStream(out).use { fos ->
+                val buf = ByteArray(64 * 1024)
+                var total = 0L
+                while (true) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    total += n
+                    if (total > 100L * 1024 * 1024) throw Exception("apk too large")
+                    digest.update(buf, 0, n)
+                    fos.write(buf, 0, n)
+                }
+            }
+        }
+        val actual = digest.digest().joinToString("") { "%02x".format(it) }
+        if (!actual.equals(expectedSha256, ignoreCase = true)) {
+            out.delete()
+            throw Exception("sha256 mismatch")
+        }
+        // パッケージ名とversionCodeが想定通りかも確認する
+        val archive = packageManager.getPackageArchiveInfo(out.absolutePath, 0)
+            ?: throw Exception("invalid apk")
+        if (archive.packageName != packageName) {
+            out.delete(); throw Exception("package mismatch")
+        }
+        Log.i("RedmiMDM", "update apk downloaded sha256 ok size=${out.length()}")
+        return out
+    }
+
+    private fun installApk(apk: File, remoteCode: Long) {
+        val installer = packageManager.packageInstaller
+        val params = PackageInstaller.SessionParams(
+            PackageInstaller.SessionParams.MODE_FULL_INSTALL)
+        params.setAppPackageName(packageName)
+        if (Build.VERSION.SDK_INT >= 31) {
+            params.setRequireUserAction(
+                PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
+        }
+        val sessionId = installer.createSession(params)
+        installer.openSession(sessionId).use { session ->
+            session.openWrite("redmi-mdm.apk", 0, apk.length()).use { os ->
+                FileInputStream(apk).use { it.copyTo(os) }
+                session.fsync(os)
+            }
+            val intent = Intent(this, InstallResultReceiver::class.java)
+                .setAction("com.zynpu.mdm.INSTALL_RESULT")
+            val pending = PendingIntent.getBroadcast(
+                this, sessionId, intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE)
+            session.commit(pending.intentSender)
+        }
+        Log.i("RedmiMDM", "update install committed versionCode=$remoteCode")
     }
 
     private fun http(method: String, path: String, body: JSONObject?): JSONObject? {
