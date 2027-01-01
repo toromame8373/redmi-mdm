@@ -734,6 +734,17 @@ fun liftAllRestrictions(c: Context) {
         } catch (e: Exception) { Log.w("RedmiMDM", "lift suspend failed", e) }
         try { d.setPermittedAccessibilityServices(admin, null) }
         catch (e: Exception) { }
+        // 削除禁止アプリ（LINE等）も一時解除中は外す
+        try {
+            val keep = Prefs.get(c)
+                .getStringSet("uninstall_blocked", emptySet()) ?: emptySet()
+            for (pkg in keep) {
+                if (pkg != c.packageName && isInstalled(c, pkg)) {
+                    try { d.setUninstallBlocked(admin, pkg, false) }
+                    catch (e: Exception) { }
+                }
+            }
+        } catch (e: Exception) { Log.w("RedmiMDM", "lift uninstall-block failed", e) }
         // 自アプリのアンインストール禁止だけは維持（安全のため）
         try { d.setUninstallBlocked(admin, c.packageName, true) }
         catch (e: Exception) { }
@@ -871,6 +882,37 @@ fun applyExtraPolicy(c: Context, policy: JSONObject, d: DevicePolicyManager,
                 bool("always_on_vpn_lockdown"))
         }
     } catch (e: Exception) { Log.w("RedmiMDM", "always-on vpn failed", e) }
+    // 削除禁止アプリ（ポリシーの uninstall_blocked_packages。LINE等）。
+    // 未インストールでもリストは保存し、毎ポーリング再適用するので、
+    // 導入後に自動で削除禁止になる。リストから外れたものは解除する。
+    try {
+        val want = mutableSetOf<String>()
+        val arr = policy.optJSONArray("uninstall_blocked_packages") ?: JSONArray()
+        for (i in 0 until arr.length()) {
+            val pkg = arr.optString(i).trim()
+            if (pkg.isNotEmpty()) want.add(pkg)
+        }
+        want.remove(c.packageName)
+        val prev = Prefs.get(c)
+            .getStringSet("uninstall_blocked", emptySet()) ?: emptySet()
+        for (pkg in prev) {
+            if (pkg !in want && isInstalled(c, pkg)) {
+                try { d.setUninstallBlocked(admin, pkg, false) }
+                catch (e: Exception) { }
+            }
+        }
+        for (pkg in want) {
+            if (isInstalled(c, pkg)) {
+                try { d.setUninstallBlocked(admin, pkg, true) }
+                catch (e: Exception) {
+                    Log.w("RedmiMDM", "setUninstallBlocked failed: $pkg", e)
+                }
+            }
+        }
+        Prefs.get(c).edit().putStringSet("uninstall_blocked", want).apply()
+    } catch (e: Exception) {
+        Log.w("RedmiMDM", "uninstall-blocked policy failed", e)
+    }
     // 自アプリのアンインストール禁止（常時）
     try { d.setUninstallBlocked(admin, c.packageName, true) } catch (e: Exception) { }
 }
@@ -2630,6 +2672,19 @@ fun sendStatusReport(c: Context, loc: Location?) {
     body.put("blocked_packages", JSONArray(
         (Prefs.get(c).getStringSet("blocked", emptySet()) ?: emptySet())
             .toList()))
+    // 削除禁止アプリ: 指定リストと、実際に削除禁止が効いているもの
+    try {
+        val want = Prefs.get(c)
+            .getStringSet("uninstall_blocked", emptySet()) ?: emptySet()
+        body.put("uninstall_blocked_packages", JSONArray(want.toList()))
+        val d = dpm(c); val admin = adminComponent(c)
+        val effective = want.filter { pkg ->
+            isInstalled(c, pkg) && try {
+                d.isUninstallBlocked(admin, pkg)
+            } catch (e: Exception) { false }
+        }
+        body.put("uninstall_blocked_effective", JSONArray(effective))
+    } catch (e: Exception) { }
     try {
         val stat = android.os.StatFs(android.os.Environment
             .getDataDirectory().absolutePath)
