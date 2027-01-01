@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """貸出管理サーバー（Python標準ライブラリのみ）"""
-import json, os, time, secrets, hmac
+import json, os, time, secrets, hmac, struct, zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
@@ -64,113 +64,237 @@ def token_ok(header, expected):
         return False
     return hmac.compare_digest(header[7:], expected)
 
-ADMIN_HTML = r"""<!doctype html><html lang="ja"><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+ADMIN_HTML = r"""<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>貸出管理</title>
+<link rel="manifest" href="/manifest.json">
+<meta name="theme-color" content="#0b1220">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="貸出管理">
+<link rel="apple-touch-icon" href="/icon-192.png">
+<link rel="icon" type="image/png" href="/icon-192.png">
 <style>
-body{font-family:sans-serif;max-width:760px;margin:0 auto;padding:12px;background:#f6f6f8;color:#111}
-h1{font-size:22px}h2{font-size:17px;margin:4px 0 10px}
-.card{background:#fff;border-radius:12px;padding:14px;margin:12px 0;box-shadow:0 1px 3px rgba(0,0,0,.12)}
-button{padding:10px 14px;margin:4px 2px;border:0;border-radius:8px;background:#2563eb;color:#fff;font-size:15px}
-button.sub{background:#e5e7eb;color:#111}button.danger{background:#dc2626}
-input[type=text],input[type=password],input[type=number],textarea{width:100%;box-sizing:border-box;padding:9px;border:1px solid #ccc;border-radius:8px;font-size:15px}
-label{display:block;padding:7px 0;font-size:15px}
-label input{transform:scale(1.25);margin-right:8px}
-.row{display:flex;gap:8px;flex-wrap:wrap}.row>*{flex:1}
-.kv{display:grid;grid-template-columns:130px 1fr;gap:4px 10px;font-size:14px}
-.kv b{color:#555;font-weight:normal}
-.applist{max-height:320px;overflow:auto;border:1px solid #ddd;border-radius:8px;padding:6px}
-.applist label{padding:5px 2px;font-size:14px;word-break:break-all}
+:root{
+  --bg:#0b1220;--bg2:#0e1628;--card:#131e33;--card2:#182642;
+  --line:#24365a;--text:#e8eef9;--muted:#93a5c4;--accent:#3b82f6;
+  --accent2:#22c55e;--danger:#ef4444;--warn:#f59e0b;--radius:18px;
+}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{margin:0;font-family:-apple-system,"Hiragino Sans","Noto Sans JP",sans-serif;
+  background:linear-gradient(180deg,#0d1730 0,var(--bg) 240px);color:var(--text);
+  padding-bottom:calc(28px + env(safe-area-inset-bottom))}
+.wrap{max-width:720px;margin:0 auto;padding:0 14px}
+header{position:sticky;top:0;z-index:10;backdrop-filter:blur(14px);
+  background:rgba(11,18,32,.78);border-bottom:1px solid rgba(36,54,90,.6);
+  padding:calc(10px + env(safe-area-inset-top)) 0 10px}
+header .wrap{display:flex;align-items:center;gap:12px}
+header img{width:40px;height:40px;border-radius:11px}
+header h1{font-size:19px;margin:0;letter-spacing:.02em}
+header .sub{font-size:12px;color:var(--muted)}
+.badge{margin-left:auto;padding:6px 12px;border-radius:999px;font-size:12px;font-weight:700;
+  background:#1e293b;color:var(--muted);border:1px solid var(--line);white-space:nowrap}
+.badge.on{background:rgba(34,197,94,.15);color:#4ade80;border-color:rgba(34,197,94,.45)}
+.badge.off{background:rgba(239,68,68,.12);color:#f87171;border-color:rgba(239,68,68,.4)}
+.card{background:linear-gradient(180deg,var(--card2),var(--card));border:1px solid var(--line);
+  border-radius:var(--radius);padding:16px;margin:14px 0;box-shadow:0 8px 24px rgba(0,0,0,.35)}
+.card h2{font-size:15px;margin:0 0 12px;display:flex;align-items:center;gap:8px}
+.card h2::before{content:"";width:4px;height:16px;border-radius:2px;background:var(--accent)}
+.hero{display:flex;align-items:center;gap:16px}
+.hero .model{font-size:20px;font-weight:800}
+.hero .meta{font-size:13px;color:var(--muted);margin-top:2px}
+.batt{margin-left:auto;text-align:right;min-width:104px}
+.batt .pct{font-size:26px;font-weight:800;line-height:1}
+.batt .lbl{font-size:11px;color:var(--muted);margin-top:3px}
+.gauge{height:8px;border-radius:99px;background:#0a1120;border:1px solid var(--line);
+  overflow:hidden;margin-top:8px}
+.gauge i{display:block;height:100%;border-radius:99px;background:linear-gradient(90deg,#22c55e,#4ade80);
+  transition:width .6s}
+.gauge i.low{background:linear-gradient(90deg,#ef4444,#f87171)}
+.gauge i.mid{background:linear-gradient(90deg,#f59e0b,#fbbf24)}
+.kv{display:grid;grid-template-columns:118px 1fr;gap:9px 12px;font-size:14px;margin-top:14px}
+.kv b{color:var(--muted);font-weight:500}
+.kv span{word-break:break-all}
+.kv a{color:#60a5fa}
+.pill{display:inline-block;padding:2px 9px;border-radius:999px;font-size:12px;font-weight:700}
+.pill.ok{background:rgba(34,197,94,.15);color:#4ade80}
+.pill.ng{background:rgba(245,158,11,.15);color:#fbbf24}
+iframe{width:100%;height:260px;border:0;border-radius:14px;margin-top:14px}
+.btns{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+button{appearance:none;border:0;border-radius:14px;padding:14px 10px;font-size:15px;font-weight:700;
+  background:linear-gradient(180deg,#4a90f7,#2563eb);color:#fff;cursor:pointer;
+  box-shadow:0 4px 14px rgba(37,99,235,.35)}
+button:active{transform:scale(.98)}
+button.sub{background:#1c2c4d;color:var(--text);box-shadow:none;border:1px solid var(--line)}
+button.danger{background:linear-gradient(180deg,#f05252,#dc2626);box-shadow:0 4px 14px rgba(220,38,38,.3);width:100%}
+button.wide{width:100%}
+input[type=text],input[type=password],input[type=number],textarea{
+  width:100%;padding:12px;border:1px solid var(--line);border-radius:12px;
+  background:#0a1120;color:var(--text);font-size:15px;margin:6px 0}
+input:focus,textarea:focus{outline:2px solid var(--accent);border-color:transparent}
+.flabel{font-size:13px;color:var(--muted);margin-top:12px;display:block}
+.small{font-size:12px;color:var(--muted);line-height:1.6}
+.switch-row{display:flex;align-items:center;gap:12px;padding:11px 2px;
+  border-bottom:1px solid rgba(36,54,90,.55);font-size:15px;cursor:pointer}
+.switch-row:last-of-type{border-bottom:0}
+.switch-row .txt{flex:1}
+.switch{position:relative;width:50px;height:30px;flex:none}
+.switch input{position:absolute;opacity:0;width:100%;height:100%;margin:0;cursor:pointer;z-index:2}
+.switch i{position:absolute;inset:0;border-radius:999px;background:#26365a;transition:.2s}
+.switch i::after{content:"";position:absolute;top:3px;left:3px;width:24px;height:24px;
+  border-radius:50%;background:#cbd5e1;transition:.2s}
+.switch input:checked + i{background:var(--accent)}
+.switch input:checked + i::after{transform:translateX(20px);background:#fff}
+.applist{max-height:340px;overflow:auto;border:1px solid var(--line);border-radius:14px;
+  background:#0a1120;margin-top:8px}
+.applist label{display:flex;align-items:center;gap:11px;padding:11px 12px;cursor:pointer;
+  border-bottom:1px solid rgba(36,54,90,.45);font-size:14px}
+.applist label:last-child{border-bottom:0}
+.applist input{width:21px;height:21px;accent-color:var(--danger);flex:none}
+.applist .pkg{display:block;font-size:11px;color:var(--muted);word-break:break-all}
+.applist label:has(input:checked){background:rgba(239,68,68,.1)}
+.count{font-size:12px;color:var(--muted);margin-top:8px}
 table{width:100%;border-collapse:collapse;font-size:13px}
-td,th{padding:5px;border-bottom:1px solid #eee;text-align:left}
-iframe{width:100%;height:280px;border:0;border-radius:8px}
-.small{font-size:12px;color:#666}
+td,th{padding:8px 4px;border-bottom:1px solid rgba(36,54,90,.55);text-align:left}
+th{color:var(--muted);font-weight:500}
+td a{color:#60a5fa;text-decoration:none}
+#toast{position:fixed;left:50%;bottom:calc(22px + env(safe-area-inset-bottom));
+  transform:translate(-50%,80px);background:#1e3a5f;color:#fff;padding:12px 20px;
+  border-radius:999px;font-size:14px;font-weight:700;box-shadow:0 10px 30px rgba(0,0,0,.5);
+  transition:transform .3s;z-index:50;max-width:92vw;text-align:center}
+#toast.show{transform:translate(-50%,0)}
+details summary{cursor:pointer;font-size:14px;color:var(--muted);padding:6px 0}
 </style>
-<h1>貸出管理</h1>
-<div class="card">
-管理トークン<input id="tok" type="password">
-<button onclick="save()">保存して読み込み</button>
-<span id="msg" class="small"></span>
+</head>
+<body>
+<header><div class="wrap">
+  <img src="/icon-192.png" alt="">
+  <div><h1>貸出管理</h1><div class="sub">Redmi 12 5G リモート管理</div></div>
+  <span class="badge" id="connbadge">接続確認中</span>
+</div></header>
+<div class="wrap">
+
+<div class="card"><h2>認証</h2>
+  <input id="tok" type="password" placeholder="管理トークン" autocomplete="current-password">
+  <button class="wide" onclick="save()">保存して読み込み</button>
+  <p class="small">トークンはこの端末のブラウザ内にだけ保存されます。ホーム画面に追加するとアプリのように開けます。</p>
 </div>
 
-<div class="card"><h2>端末状態</h2><div id="status">読み込み中…</div>
-<div id="map"></div></div>
+<div class="card"><h2>端末状態</h2>
+  <div id="hero"></div>
+  <div id="status">読み込み中…</div>
+  <div id="map"></div>
+</div>
 
 <div class="card"><h2>操作（コマンド送信）</h2>
-<div class="row">
-<button onclick="cmd('locate')">今すぐ位置取得</button>
-<button onclick="cmd('ring')">音を鳴らす</button>
-</div><div class="row">
-<button class="sub" onclick="if(confirm('遠隔ロックしますか？'))cmd('lock')">遠隔ロック</button>
-<button class="sub" onclick="if(confirm('再起動しますか？'))cmd('reboot')">再起動</button>
-</div>
-メッセージ送信<input id="msgtext" type="text" placeholder="端末に全画面表示する文面">
-<button onclick="sendMessage()">メッセージを送る</button>
-<p class="small">指示は端末の次回ポーリング（最大約60秒）で実行されます。</p>
-<button class="danger" onclick="wipe()">初期化（ワイプ）</button>
+  <div class="btns">
+    <button onclick="cmd('locate')">📍 今すぐ位置取得</button>
+    <button onclick="cmd('ring')">🔔 音を鳴らす</button>
+    <button class="sub" onclick="if(confirm('遠隔ロックしますか？'))cmd('lock')">🔒 遠隔ロック</button>
+    <button class="sub" onclick="if(confirm('再起動しますか？'))cmd('reboot')">🔄 再起動</button>
+  </div>
+  <label class="flabel">メッセージ送信（端末に全画面表示）</label>
+  <input id="msgtext" type="text" placeholder="表示する文面">
+  <button class="wide" onclick="sendMessage()">メッセージを送る</button>
+  <p class="small">指示は端末の次回ポーリング（最大約60秒）で実行されます。</p>
+  <button class="danger" onclick="wipe()">初期化（ワイプ）</button>
 </div>
 
 <div class="card"><h2>アプリ制限（ブロック画面対象）</h2>
-<p class="small">チェックしたアプリは、起動するとブロック画面が出てホームへ戻されます。
-自アプリ・設定・電話・ランチャーは自動で除外されます。</p>
-<input id="appfilter" type="text" placeholder="アプリ名・パッケージ名で絞り込み" oninput="renderApps()">
-<div class="applist" id="apps"></div>
-<p class="small">一覧に無いものは1行1パッケージ名で追加:</p>
-<textarea id="blocked_extra" rows="3"></textarea>
+  <p class="small">チェックしたアプリは、起動するとブロック画面が出てホームへ戻されます。
+  自アプリ・設定・電話・ランチャーは自動で除外されます。</p>
+  <input id="appfilter" type="text" placeholder="🔎 アプリ名・パッケージ名で絞り込み" oninput="renderApps()">
+  <div class="applist" id="apps"></div>
+  <div class="count" id="appcount"></div>
+  <label class="flabel">一覧に無いものは1行1パッケージ名で追加</label>
+  <textarea id="blocked_extra" rows="3"></textarea>
 </div>
 
 <div class="card"><h2>ポリシー</h2>
-<label><input type="checkbox" id="install_restricted">アプリのインストール制限</label>
-<label><input type="checkbox" id="camera_disabled">カメラ無効化</label>
-<label><input type="checkbox" id="screen_capture_disabled">スクリーンショット／画面録画禁止</label>
-<label><input type="checkbox" id="status_bar_disabled">ステータスバー無効化</label>
-<label><input type="checkbox" id="keyguard_disabled">ロック画面無効化</label>
-<label><input type="checkbox" id="location_disabled">位置情報そのものを無効化（位置取得も止まります）</label>
-<label><input type="checkbox" id="disallow_factory_reset">工場出荷時リセット禁止</label>
-<label><input type="checkbox" id="disallow_safe_boot">セーフモード禁止</label>
-<label><input type="checkbox" id="disallow_debugging">USBデバッグ禁止</label>
-<label><input type="checkbox" id="disallow_unknown_sources">提供元不明アプリのインストール禁止</label>
-<label><input type="checkbox" id="disallow_vpn_config">VPN設定変更禁止</label>
-<label><input type="checkbox" id="disallow_modify_accounts">アカウント追加・削除禁止</label>
-<label><input type="checkbox" id="disallow_add_user">ユーザー追加禁止</label>
-<label><input type="checkbox" id="disallow_bluetooth">Bluetooth無効化</label>
-<label><input type="checkbox" id="disallow_usb_file_transfer">USBファイル転送禁止</label>
-<label><input type="checkbox" id="disallow_uninstall_apps">アプリのアンインストール禁止</label>
-位置送信間隔（秒、最小60）<input id="location_interval_sec" type="number" min="60">
-自動ロックまでの時間（秒、0で無効）<input id="max_time_to_lock_sec" type="number" min="0">
-常時接続VPNパッケージ名（空で解除。例 com.tailscale.ipn）<input id="always_on_vpn_package" type="text">
-<label><input type="checkbox" id="always_on_vpn_lockdown">VPNが切れたら通信を遮断（ロックダウン）</label>
-<p class="small">常時接続VPNは、インストール済みのパッケージ名でないと端末側で無視されます。
-間違えると管理サーバーへ届かなくなる恐れがあるので注意。</p>
-<button onclick="savePolicy()">ポリシーとアプリ制限を保存</button>
+  <div id="policies"></div>
+  <label class="flabel">位置送信間隔（秒、最小60）</label>
+  <input id="location_interval_sec" type="number" min="60">
+  <label class="flabel">自動ロックまでの時間（秒、0で無効）</label>
+  <input id="max_time_to_lock_sec" type="number" min="0">
+  <label class="flabel">常時接続VPNパッケージ名（空で解除。例 com.tailscale.ipn）</label>
+  <input id="always_on_vpn_package" type="text">
+  <p class="small">常時接続VPNは、インストール済みのパッケージ名でないと端末側で無視されます。
+  間違えると管理サーバーへ届かなくなる恐れがあるので注意。</p>
+  <button class="wide" onclick="savePolicy()">ポリシーとアプリ制限を保存</button>
 </div>
 
 <div class="card"><h2>位置情報履歴</h2><div id="history">-</div></div>
 
+</div>
+<div id="toast"></div>
 <script>
 const $=id=>document.getElementById(id);
-const BOOLS=["install_restricted","camera_disabled","screen_capture_disabled",
-"status_bar_disabled","keyguard_disabled","location_disabled",
-"disallow_factory_reset","disallow_safe_boot","disallow_debugging",
-"disallow_unknown_sources","disallow_vpn_config","disallow_modify_accounts",
-"disallow_add_user","disallow_bluetooth","disallow_usb_file_transfer",
-"disallow_uninstall_apps","always_on_vpn_lockdown"];
-let allApps=[], blockedSet=new Set(), policyLoaded=false;
+const POLICY_LABELS=[
+["install_restricted","アプリのインストール制限"],
+["camera_disabled","カメラ無効化"],
+["screen_capture_disabled","スクリーンショット／画面録画禁止"],
+["status_bar_disabled","ステータスバー無効化"],
+["keyguard_disabled","ロック画面無効化"],
+["location_disabled","位置情報そのものを無効化（位置取得も止まります）"],
+["disallow_factory_reset","工場出荷時リセット禁止"],
+["disallow_safe_boot","セーフモード禁止"],
+["disallow_debugging","USBデバッグ禁止"],
+["disallow_unknown_sources","提供元不明アプリのインストール禁止"],
+["disallow_vpn_config","VPN設定変更禁止"],
+["disallow_modify_accounts","アカウント追加・削除禁止"],
+["disallow_add_user","ユーザー追加禁止"],
+["disallow_bluetooth","Bluetooth無効化"],
+["disallow_usb_file_transfer","USBファイル転送禁止"],
+["disallow_uninstall_apps","アプリのアンインストール禁止"],
+["always_on_vpn_lockdown","VPNが切れたら通信を遮断（ロックダウン）"]];
+const BOOLS=POLICY_LABELS.map(p=>p[0]);
+$('policies').innerHTML=POLICY_LABELS.map(([k,label])=>
+  '<label class="switch-row"><span class="txt">'+label+'</span>'+
+  '<span class="switch"><input type="checkbox" id="'+k+'"><i></i></span></label>').join('');
+let allApps=[], blockedSet=new Set(), policyLoaded=false, toastTimer=null;
 $('tok').value=localStorage.getItem('admin_token')||'';
+function toast(t){const el=$('toast');el.textContent=t;el.classList.add('show');
+  clearTimeout(toastTimer);toastTimer=setTimeout(()=>el.classList.remove('show'),2600);}
 function save(){localStorage.setItem('admin_token',$('tok').value);policyLoaded=false;refresh();}
 function headers(){return{'Authorization':'Bearer '+$('tok').value,'Content-Type':'application/json'};}
 function esc(s){return String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
+function agoText(sec){
+  if(sec<60)return sec+'秒前';
+  if(sec<3600)return Math.floor(sec/60)+'分前';
+  if(sec<86400)return Math.floor(sec/3600)+'時間前';
+  return Math.floor(sec/86400)+'日前';}
 async function refresh(){
-  const r=await fetch('/api/admin/status',{headers:headers()});
-  if(!r.ok){$('status').textContent='認証エラー（管理トークンを確認）';return;}
+  let r;
+  try{r=await fetch('/api/admin/status',{headers:headers()});}
+  catch(e){$('connbadge').textContent='サーバー不通';$('connbadge').className='badge off';return;}
+  if(!r.ok){$('status').textContent='認証エラー（管理トークンを確認）';
+    $('connbadge').textContent='認証エラー';$('connbadge').className='badge off';return;}
   const s=await r.json(), rep=s.last_report||{};
-  const ago=rep.received_at?Math.max(0,Math.round(Date.now()/1000-rep.received_at))+'秒前':'なし';
-  let rows=[['最終接続',(rep.received_at?new Date(rep.received_at*1000).toLocaleString():'なし')+'（'+ago+'）'],
-    ['機種',rep.model||'-'],['Android',(rep.android_version||'-')+' / パッチ '+(rep.security_patch||'-')],
-    ['電池',(rep.battery??'-')+'%'+(rep.charging?'（充電中）':'')],
-    ['デバイスオーナー',rep.device_owner?'有効':'無効'],
+  const agoSec=rep.received_at?Math.max(0,Math.round(Date.now()/1000-rep.received_at)):null;
+  const online=agoSec!=null&&agoSec<180;
+  const badge=$('connbadge');
+  badge.textContent=agoSec==null?'未接続':(online?'● 接続中':'最終接続 '+agoText(agoSec));
+  badge.className='badge '+(online?'on':'off');
+  const batt=rep.battery;
+  $('hero').innerHTML='<div class="hero"><div>'+
+    '<div class="model">'+esc(rep.model||'端末未接続')+'</div>'+
+    '<div class="meta">Android '+esc(rep.android_version||'-')+
+    ' ・ パッチ '+esc(rep.security_patch||'-')+'</div>'+
+    '<div class="meta">最終接続 '+(rep.received_at?
+      new Date(rep.received_at*1000).toLocaleString()+'（'+agoText(agoSec)+'）':'なし')+'</div></div>'+
+    (batt!=null?'<div class="batt"><div class="pct">'+batt+'%</div>'+
+      '<div class="lbl">'+(rep.charging?'⚡ 充電中':'電池残量')+'</div>'+
+      '<div class="gauge"><i class="'+(batt<=20?'low':batt<=50?'mid':'')+
+      '" style="width:'+batt+'%"></i></div></div>':'')+'</div>';
+  let rows=[
+    ['デバイスオーナー',rep.device_owner?'<span class="pill ok">有効</span>':'<span class="pill ng">無効</span>'],
     ['管理アプリ版','versionCode '+(rep.app_version_code??'-')],
-    ['ブロック画面サービス',rep.accessibility_running?'動作中':'停止中（suspendで代替中）'],
+    ['ブロック画面',rep.accessibility_running?'<span class="pill ok">動作中</span>':
+      '<span class="pill ng">停止中（suspendで代替）</span>'],
     ['ストレージ',rep.storage_free_gb!=null?('空き '+rep.storage_free_gb+'GB / '+rep.storage_total_gb+'GB'):'-'],
     ['ブロック中',(rep.blocked_packages||[]).join(', ')||'なし']];
   if(rep.lat!=null)rows.push(['位置',rep.lat+', '+rep.lon+'（精度'+Math.round(rep.accuracy||0)+'m） '+
@@ -194,7 +318,8 @@ async function refresh(){
     $('always_on_vpn_package').value=s.policy.always_on_vpn_package||'';
     blockedSet=new Set(s.policy.blocked_packages||[]);
     const known=new Set(allApps.map(a=>a.pkg));
-    $('blocked_extra').value=[...blockedSet].filter(p=>!known.has(p)).join('\n');
+    $('blocked_extra').value=[...blockedSet].filter(p=>!known.has(p)).join('
+');
   }
   renderApps();
 }
@@ -202,16 +327,19 @@ function renderApps(){
   const q=($('appfilter').value||'').toLowerCase();
   document.querySelectorAll('#apps input[type=checkbox]').forEach(cb=>{
     if(cb.checked)blockedSet.add(cb.value);else blockedSet.delete(cb.value);});
-  $('apps').innerHTML=allApps
-    .filter(a=>!q||a.pkg.toLowerCase().includes(q)||(a.label||'').toLowerCase().includes(q))
-    .map(a=>'<label><input type="checkbox" value="'+esc(a.pkg)+'"'+
-      (blockedSet.has(a.pkg)?' checked':'')+'>'+esc(a.label)+' <span class="small">'+esc(a.pkg)+'</span></label>')
-    .join('')||'<span class="small">アプリ一覧がまだ届いていません</span>';
+  const list=allApps.filter(a=>!q||a.pkg.toLowerCase().includes(q)||(a.label||'').toLowerCase().includes(q));
+  $('apps').innerHTML=list.map(a=>'<label><input type="checkbox" value="'+esc(a.pkg)+'"'+
+      (blockedSet.has(a.pkg)?' checked':'')+' onchange="renderApps()"><span>'+esc(a.label)+
+      '<span class="pkg">'+esc(a.pkg)+'</span></span></label>').join('')
+    ||'<div class="small" style="padding:12px">'+(allApps.length?'該当なし':'アプリ一覧がまだ届いていません')+'</div>';
+  $('appcount').textContent='ブロック対象 '+blockedSet.size+' 件 / 全 '+allApps.length+' アプリ';
 }
 async function cmd(c,text){
-  await fetch('/api/admin/command',{method:'POST',headers:headers(),
-    body:JSON.stringify({command:c,text:text||''})});
-  $('msg').textContent='送信しました: '+c;
+  try{
+    const r=await fetch('/api/admin/command',{method:'POST',headers:headers(),
+      body:JSON.stringify({command:c,text:text||''})});
+    toast(r.ok?'送信しました: '+c:'送信失敗（認証確認）');
+  }catch(e){toast('送信失敗（サーバー不通）');}
 }
 function sendMessage(){const t=$('msgtext').value.trim();if(t)cmd('message',t);}
 function wipe(){
@@ -221,18 +349,135 @@ function wipe(){
 }
 async function savePolicy(){
   renderApps();
-  const extra=$('blocked_extra').value.split('\n').map(x=>x.trim()).filter(Boolean);
+  const extra=$('blocked_extra').value.split('
+').map(x=>x.trim()).filter(Boolean);
   const body={blocked_packages:[...new Set([...blockedSet,...extra])],
     location_interval_sec:parseInt($('location_interval_sec').value)||300,
     max_time_to_lock_sec:parseInt($('max_time_to_lock_sec').value)||0,
     always_on_vpn_package:$('always_on_vpn_package').value.trim()};
   for(const k of BOOLS)body[k]=$(k).checked;
-  const r=await fetch('/api/admin/policy',{method:'POST',headers:headers(),body:JSON.stringify(body)});
-  $('msg').textContent=r.ok?'保存しました（端末の次回ポーリングで反映）':'保存失敗';
+  try{
+    const r=await fetch('/api/admin/policy',{method:'POST',headers:headers(),body:JSON.stringify(body)});
+    toast(r.ok?'保存しました（次回ポーリングで反映）':'保存失敗（認証確認）');
+  }catch(e){toast('保存失敗（サーバー不通）');}
   policyLoaded=false;refresh();
 }
 refresh();setInterval(refresh,30000);
-</script></html>"""
+if('serviceWorker' in navigator){
+  navigator.serviceWorker.register('/sw.js').catch(()=>{});
+}
+</script>
+</body>
+</html>
+"""
+
+MANIFEST = {
+    "name": "貸出管理",
+    "short_name": "貸出管理",
+    "description": "貸出端末リモート管理",
+    "start_url": "/",
+    "scope": "/",
+    "display": "standalone",
+    "orientation": "portrait",
+    "theme_color": "#0b1220",
+    "background_color": "#0b1220",
+    "icons": [
+        {"src": "/icon-192.png", "sizes": "192x192", "type": "image/png",
+         "purpose": "any maskable"},
+        {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png",
+         "purpose": "any maskable"},
+    ],
+}
+
+SERVICE_WORKER = r"""
+const CACHE = 'kasidasi-admin-v1';
+const SHELL = ['/', '/manifest.json', '/icon-192.png', '/icon-512.png'];
+self.addEventListener('install', e => {
+  e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL)).then(() => self.skipWaiting()));
+});
+self.addEventListener('activate', e => {
+  e.waitUntil(caches.keys().then(keys =>
+    Promise.all(keys.filter(k => k !== CACHE).map(k => caches.delete(k))))
+    .then(() => self.clients.claim()));
+});
+self.addEventListener('fetch', e => {
+  const url = new URL(e.request.url);
+  // APIは常にネットワーク（キャッシュしない）
+  if (url.pathname.startsWith('/api/') || e.request.method !== 'GET') return;
+  e.respondWith(
+    fetch(e.request).then(res => {
+      const copy = res.clone();
+      caches.open(CACHE).then(c => c.put(e.request, copy));
+      return res;
+    }).catch(() => caches.match(e.request))
+  );
+});
+"""
+
+_ICON_CACHE = {}
+
+def _png_chunk(tag, data):
+    chunk = struct.pack(">I", len(data)) + tag + data
+    return chunk + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff)
+
+def make_icon(size):
+    """単一ファイル運用のためアイコンPNGをその場で生成する（スマホ＋チェック印）。"""
+    if size in _ICON_CACHE:
+        return _ICON_CACHE[size]
+    rows = []
+    r_out = size * 0.22
+    # スマホ本体（白枠）の矩形
+    px0, px1 = size * 0.30, size * 0.70
+    py0, py1 = size * 0.16, size * 0.84
+    border = size * 0.045
+    for y in range(size):
+        row = bytearray(b"\x00")
+        t = y / max(1, size - 1)
+        # 背景グラデーション #1d4ed8 -> #0b1220
+        br = int(0x1d + (0x0b - 0x1d) * t)
+        bg = int(0x4e + (0x12 - 0x4e) * t)
+        bb = int(0xd8 + (0x20 - 0xd8) * t)
+        for x in range(size):
+            # 角丸マスク
+            cx = min(x, size - 1 - x)
+            cy = min(y, size - 1 - y)
+            if cx < r_out and cy < r_out:
+                dx, dy = r_out - cx, r_out - cy
+                if dx * dx + dy * dy > r_out * r_out:
+                    row += b"\x00\x00\x00\x00"
+                    continue
+            r, g, b, a = br, bg, bb, 255
+            # スマホ枠
+            if px0 <= x <= px1 and py0 <= y <= py1:
+                inner = (px0 + border <= x <= px1 - border
+                         and py0 + border <= y <= py1 - border)
+                if not inner:
+                    r, g, b = 255, 255, 255
+                else:
+                    r, g, b = 0x0e, 0x1a, 0x33
+                    # チェック印（緑）
+                    u = (x - px0) / (px1 - px0)
+                    v = (y - py0) / (py1 - py0)
+                    # 2本の線分への距離で判定
+                    def seg_dist(u, v, x1, y1, x2, y2):
+                        dx, dy = x2 - x1, y2 - y1
+                        tt = max(0.0, min(1.0, ((u - x1) * dx + (v - y1) * dy)
+                                          / (dx * dx + dy * dy)))
+                        ex, ey = u - (x1 + tt * dx), v - (y1 + tt * dy)
+                        return (ex * ex + ey * ey) ** 0.5
+                    if min(seg_dist(u, v, 0.28, 0.52, 0.45, 0.68),
+                           seg_dist(u, v, 0.45, 0.68, 0.75, 0.34)) < 0.075:
+                        r, g, b = 0x4a, 0xde, 0x80
+            row += bytes((r, g, b, a))
+        rows.append(bytes(row))
+    raw = b"".join(rows)
+    png = (b"\x89PNG\r\n\x1a\n"
+           + _png_chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0))
+           + _png_chunk(b"IDAT", zlib.compress(raw, 6))
+           + _png_chunk(b"IEND", b""))
+    _ICON_CACHE[size] = png
+    return png
+
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
@@ -246,6 +491,14 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def send_bytes(self, body, content_type, cache="no-cache"):
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", cache)
+        self.end_headers()
+        self.wfile.write(body)
+
     def read_json(self):
         n = int(self.headers.get("Content-Length") or 0)
         if n == 0:
@@ -255,12 +508,17 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = urlparse(self.path).path
         if path == "/":
-            body = ADMIN_HTML.encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            self.send_bytes(ADMIN_HTML.encode(), "text/html; charset=utf-8")
+        elif path == "/manifest.json":
+            self.send_bytes(json.dumps(MANIFEST, ensure_ascii=False).encode(),
+                            "application/manifest+json; charset=utf-8")
+        elif path == "/sw.js":
+            self.send_bytes(SERVICE_WORKER.encode(),
+                            "application/javascript; charset=utf-8")
+        elif path in ("/icon-192.png", "/icon-512.png"):
+            size = 192 if "192" in path else 512
+            self.send_bytes(make_icon(size), "image/png",
+                            cache="public, max-age=86400")
         elif path == "/api/device/poll":
             if not token_ok(self.headers.get("Authorization"), CONFIG["device_token"]):
                 return self.send_json({"error": "unauthorized"}, 401)
