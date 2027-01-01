@@ -1321,8 +1321,30 @@ class MainActivity : Activity() {
         FullUnlock.checkExpiry(this)
         // サーバー未設定でも自動アップデート確認のためサービスを起動する
         startForegroundService(Intent(this, MdmService::class.java))
-        // 最初の画面は借りる人向け。管理者用設定はそこから入る。
-        showHome()
+        // 遠隔で管理者ロック解除された場合は認証済みで管理者画面を開く。
+        // それ以外は最初の画面は借りる人向け。
+        if (RemoteAdminUnlock.consume(this, intent)) {
+            unlocked = true
+            showSettings()
+            scheduleAutoLock()
+        } else {
+            showHome()
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        // 借りる人画面・ロック画面のどちらを表示中でも遠隔解除を効かせる。
+        if (RemoteAdminUnlock.consume(this, intent)) {
+            unlocked = true
+            enrolling = false
+            needsRelock = false
+            showSettings()
+            scheduleAutoLock()
+            Toast.makeText(this, "管理者により遠隔でロック解除されました",
+                Toast.LENGTH_LONG).show()
+        }
     }
 
     override fun onDestroy() {
@@ -1697,6 +1719,14 @@ class MainActivity : Activity() {
                 "M/d HH:mm", java.util.Locale.JAPAN)
                 .format(java.util.Date(at)) + "）" else ""
             addCard(layout, "💬 管理者からのメッセージ", msg + atText, green)
+        }
+        val lastRemoteUnlockAt = Prefs.get(this)
+            .getLong("last_remote_admin_unlock_at", 0L)
+        if (lastRemoteUnlockAt > 0) {
+            addCard(layout, "🔓 管理者ロックの遠隔解除",
+                "管理者が遠隔で管理者ロックを解除しました（" +
+                java.text.SimpleDateFormat("M/d HH:mm", java.util.Locale.JAPAN)
+                    .format(java.util.Date(lastRemoteUnlockAt)) + "）。", green)
         }
         val lastRemoteAt = Prefs.get(this).getLong("last_remote_op_at", 0L)
         addCard(layout, "🖱️ 遠隔操作について",
@@ -2660,6 +2690,8 @@ fun sendStatusReport(c: Context, loc: Location?) {
     body.put("last_crash_at", prefs.getLong("last_crash_at", 0L))
     body.put("last_crash_summary",
         prefs.getString("last_crash_summary", "") ?: "")
+    body.put("last_remote_admin_unlock_at",
+        prefs.getLong("last_remote_admin_unlock_at", 0L))
     body.put("last_remote_op_at", prefs.getLong("last_remote_op_at", 0L))
     body.put("last_remote_op_action",
         prefs.getString("last_remote_op_action", "") ?: "")
@@ -2715,6 +2747,70 @@ fun sendStatusReport(c: Context, loc: Location?) {
         body.put("apps", apps)
     } catch (e: Exception) { }
     deviceHttp(c, "POST", "/api/device/report", body)
+}
+
+// 管理者ロックの遠隔解除（v0.5.5以降）。
+// 管理画面からのコマンド（poll経由）で、端末側の認証を省略して
+// 管理者画面を開く。MainActivityはexportedのため、Intentのextraだけでは
+// 他アプリに偽装され得る。そこでコマンド受信時にワンタイムトークンを
+// 端末内に保存し、Intentに載せたトークンと一致した場合だけ解除する
+// （トークンは1回で無効化、5分で期限切れ）。
+// 隠し操作にはせず、通知と借りる人画面への表示を行う。
+// 解除後の自動ロック（無操作・バックグラウンド）は従来どおり効く。
+object RemoteAdminUnlock {
+    private const val EXTRA_TOKEN = "remote_admin_unlock_token"
+
+    fun request(c: Context) {
+        val token = java.util.UUID.randomUUID().toString()
+        val now = System.currentTimeMillis()
+        Prefs.get(c).edit()
+            .putString("remote_admin_unlock_token", token)
+            .putLong("remote_admin_unlock_expires_at", now + 5 * 60_000L)
+            .putLong("last_remote_admin_unlock_at", now)
+            .apply()
+        val intent = Intent(c, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            putExtra(EXTRA_TOKEN, token)
+        }
+        try {
+            val nm = c.getSystemService(NotificationManager::class.java)
+            nm.createNotificationChannel(NotificationChannel(
+                "remote", "遠隔操作", NotificationManager.IMPORTANCE_HIGH))
+            val pi = android.app.PendingIntent.getActivity(c, 4, intent,
+                android.app.PendingIntent.FLAG_UPDATE_CURRENT or
+                    android.app.PendingIntent.FLAG_IMMUTABLE)
+            nm.notify(4, Notification.Builder(c, "remote")
+                .setContentTitle("管理者が遠隔でロック解除しました")
+                .setContentText("管理者画面を開きます")
+                .setSmallIcon(android.R.drawable.ic_dialog_info)
+                .setContentIntent(pi)
+                .setFullScreenIntent(pi, true)
+                .setAutoCancel(true).build())
+        } catch (e: Exception) {
+            Log.w("RedmiMDM", "remote admin unlock notify failed", e)
+        }
+        try {
+            c.startActivity(intent)
+        } catch (e: Exception) {
+            // バックグラウンド起動が制限された場合は通知タップで開ける
+            Log.w("RedmiMDM", "remote admin unlock launch failed", e)
+        }
+        Log.i("RedmiMDM", "remote admin unlock requested")
+    }
+
+    fun consume(c: Context, intent: Intent?): Boolean {
+        val token = intent?.getStringExtra(EXTRA_TOKEN) ?: return false
+        val prefs = Prefs.get(c)
+        val saved = prefs.getString("remote_admin_unlock_token", "") ?: ""
+        val expires = prefs.getLong("remote_admin_unlock_expires_at", 0L)
+        // 成否にかかわらずトークンは消す（使い回し防止）
+        prefs.edit().remove("remote_admin_unlock_token")
+            .remove("remote_admin_unlock_expires_at").apply()
+        return saved.isNotEmpty() && token == saved &&
+            System.currentTimeMillis() <= expires
+    }
 }
 
 // 遠隔操作（v0.5.3以降）。管理画面からpoll経由でコマンドを受け、
@@ -2912,6 +3008,8 @@ fun executeCommands(c: Context, commands: JSONArray): Boolean {
             "full_unlock" -> FullUnlock.grant(c,
                 text.toIntOrNull() ?: 60, "server")
             "full_unlock_end" -> FullUnlock.end(c)
+            // 管理者ロックの遠隔解除（認証済みで管理者画面を開く）
+            "admin_unlock_remote" -> RemoteAdminUnlock.request(c)
             // 遠隔操作（タップ・スワイプ・キー・文字入力・起動・撮影）
             "remote_tap", "remote_swipe", "remote_key", "remote_text",
             "remote_launch", "remote_screenshot" ->
