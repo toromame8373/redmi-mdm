@@ -13,12 +13,12 @@ rm -rf "$OUT"; mkdir -p "$OUT/classes" "$OUT/res"
 "$BT/aapt2" link -o "$OUT/unsigned.apk" -I "$AJAR" \
   --manifest app/src/main/AndroidManifest.xml \
   --min-sdk-version 26 --target-sdk-version 34 \
-  --version-code 4 --version-name 0.3.0 "$OUT/res.zip"
+  --version-code 5 --version-name 0.4.0 "$OUT/res.zip"
 # 次回更新時は --version-code を上げ、version.json の versionCode/sha256 も合わせること
 
 # Kotlinコンパイル
 "$KOTLINC" -classpath "$AJAR" -d "$OUT/classes" \
-  app/src/main/java/com/zynpu/mdm/Main.kt
+  app/src/main/java/com/zynpu/mdm/*.kt
 
 # DEX化（Kotlinランタイム同梱）
 "$BT/d8" --lib "$AJAR" --min-api 26 --output "$OUT" \
