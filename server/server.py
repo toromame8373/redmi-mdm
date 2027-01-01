@@ -32,7 +32,7 @@ POLICY_DEFAULTS = {
     "always_on_vpn_lockdown": False,
 }
 BOOL_KEYS = [k for k, v in POLICY_DEFAULTS.items() if isinstance(v, bool)]
-COMMANDS = ("lock", "locate", "reboot", "wipe", "ring", "message")
+COMMANDS = ("lock", "locate", "reboot", "wipe", "ring", "message", "totp_reset")
 
 def load_config():
     with open(CONFIG_PATH) as f:
@@ -201,6 +201,9 @@ details summary{cursor:pointer;font-size:14px;color:var(--muted);padding:6px 0}
   <input id="msgtext" type="text" placeholder="表示する文面">
   <button class="wide" onclick="sendMessage()">メッセージを送る</button>
   <p class="small">指示は端末の次回ポーリング（最大約60秒）で実行されます。</p>
+  <button class="sub wide" onclick="totpReset()">🔑 設定画面のTOTPロックをリセット</button>
+  <p class="small">認証アプリを失くしたとき用。次に端末で貸出管理アプリを開くと
+  TOTPの再登録画面になります（それまでは設定画面に入れません）。</p>
   <button class="danger" onclick="wipe()">初期化（ワイプ）</button>
 </div>
 
@@ -295,6 +298,8 @@ async function refresh(){
     ['管理アプリ版','versionCode '+(rep.app_version_code??'-')],
     ['ブロック画面',rep.accessibility_running?'<span class="pill ok">動作中</span>':
       '<span class="pill ng">停止中（suspendで代替）</span>'],
+    ['設定画面TOTP',rep.totp_enabled?'<span class="pill ok">有効</span>':
+      '<span class="pill ng">未登録</span>'],
     ['ストレージ',rep.storage_free_gb!=null?('空き '+rep.storage_free_gb+'GB / '+rep.storage_total_gb+'GB'):'-'],
     ['ブロック中',(rep.blocked_packages||[]).join(', ')||'なし']];
   if(rep.lat!=null)rows.push(['位置',rep.lat+', '+rep.lon+'（精度'+Math.round(rep.accuracy||0)+'m） '+
@@ -342,6 +347,10 @@ async function cmd(c,text){
   }catch(e){toast('送信失敗（サーバー不通）');}
 }
 function sendMessage(){const t=$('msgtext').value.trim();if(t)cmd('message',t);}
+function totpReset(){
+  if(!confirm('端末の設定画面TOTPロックをリセットしますか？\n次にアプリを開いたときに再登録が必要になります。'))return;
+  cmd('totp_reset');
+}
 function wipe(){
   if(!confirm('端末を初期化します。本当に実行しますか？'))return;
   if(prompt('確認のため WIPE と入力')!=='WIPE')return;
