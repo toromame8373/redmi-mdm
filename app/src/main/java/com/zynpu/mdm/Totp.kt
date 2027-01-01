@@ -6,7 +6,7 @@ import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
 // TOTP (RFC 6238 / HOTP RFC 4226) の自前実装。
-// SHA1・30秒ステップ・6桁。Google Authenticator等の認証アプリ互換。
+// SHA1・30秒ステップ・6桁。認証アプリ互換。
 // Android依存を持たないので単体検証できる。
 object Totp {
     private const val ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
@@ -95,7 +95,7 @@ object Totp {
         return false
     }
 
-    // Google Authenticator等へ登録するための otpauth:// URI。
+    // 認証アプリへ登録するための otpauth:// URI。
     fun otpauthUri(secretBase32: String, account: String): String {
         val label = URLEncoder.encode("貸出管理:$account", "UTF-8")
             .replace("+", "%20")
