@@ -10,7 +10,10 @@ import android.content.pm.PackageManager
 import android.location.Location
 import android.location.LocationManager
 import android.media.AudioManager
+import android.net.Uri
 import android.os.*
+import android.text.InputFilter
+import android.text.InputType
 import android.provider.Settings
 import android.util.Log
 import android.view.Gravity
@@ -90,6 +93,179 @@ object Prefs {
     fun get(c: Context) = c.getSharedPreferences("mdm", Context.MODE_PRIVATE)
     fun server(c: Context) = get(c).getString("server", "") ?: ""
     fun token(c: Context) = get(c).getString("token", "") ?: ""
+}
+
+// 設定画面のTOTP（Google Authenticator等の6桁コード）ロック。
+// 秘密鍵は端末内のSharedPreferencesにだけ保存し、サーバーへは送らない。
+object TotpGate {
+    private const val KEY_SECRET = "totp_secret"
+    private const val KEY_PENDING = "totp_pending_secret"
+    private const val KEY_ENABLED = "totp_enabled"
+    private const val KEY_FAILS = "totp_fail_count"
+    private const val KEY_COOLDOWN = "totp_cooldown_until"
+    const val MAX_FAILS = 5
+    const val COOLDOWN_MS = 60_000L
+
+    fun isEnabled(c: Context) = Prefs.get(c).getBoolean(KEY_ENABLED, false)
+    fun secret(c: Context) = Prefs.get(c).getString(KEY_SECRET, "") ?: ""
+
+    // 登録待ちの秘密鍵。無ければ生成して保存する（画面を閉じても同じ鍵を表示）。
+    fun pendingSecret(c: Context, regenerate: Boolean = false): String {
+        val p = Prefs.get(c)
+        var s = if (regenerate) "" else (p.getString(KEY_PENDING, "") ?: "")
+        if (s.isEmpty()) {
+            s = Totp.generateSecret()
+            p.edit().putString(KEY_PENDING, s).apply()
+        }
+        return s
+    }
+
+    // 登録確認コードが合えばロックを有効化する。
+    fun confirmEnrollment(c: Context, code: String): Boolean {
+        val pending = Prefs.get(c).getString(KEY_PENDING, "") ?: ""
+        if (pending.isEmpty() || !Totp.verify(pending, code)) return false
+        Prefs.get(c).edit()
+            .putString(KEY_SECRET, pending)
+            .putBoolean(KEY_ENABLED, true)
+            .remove(KEY_PENDING).remove(KEY_FAILS).remove(KEY_COOLDOWN)
+            .apply()
+        Log.i("RedmiMDM", "TOTP enrollment confirmed, lock enabled")
+        return true
+    }
+
+    fun cooldownRemainingMs(c: Context): Long =
+        maxOf(0L, Prefs.get(c).getLong(KEY_COOLDOWN, 0) - System.currentTimeMillis())
+
+    // ロック解除の試行。成功で失敗回数をリセット、5回連続失敗で60秒クールダウン。
+    fun tryUnlock(c: Context, code: String): Boolean {
+        if (cooldownRemainingMs(c) > 0) return false
+        if (Totp.verify(secret(c), code)) {
+            Prefs.get(c).edit().remove(KEY_FAILS).remove(KEY_COOLDOWN).apply()
+            return true
+        }
+        val p = Prefs.get(c)
+        val fails = p.getInt(KEY_FAILS, 0) + 1
+        val e = p.edit()
+        if (fails >= MAX_FAILS) {
+            e.putLong(KEY_COOLDOWN, System.currentTimeMillis() + COOLDOWN_MS)
+            e.remove(KEY_FAILS)
+            Log.w("RedmiMDM", "TOTP cooldown started")
+        } else {
+            e.putInt(KEY_FAILS, fails)
+        }
+        e.apply()
+        return false
+    }
+
+    fun failCount(c: Context) = Prefs.get(c).getInt(KEY_FAILS, 0)
+
+    // 管理画面からの totp_reset コマンド用。次回開いたときに再登録になる。
+    fun reset(c: Context) {
+        Prefs.get(c).edit()
+            .remove(KEY_SECRET).remove(KEY_PENDING)
+            .putBoolean(KEY_ENABLED, false)
+            .remove(KEY_FAILS).remove(KEY_COOLDOWN)
+            .apply()
+        Log.i("RedmiMDM", "TOTP reset by admin command")
+    }
+}
+
+
+// 自動アップデート本体。サービス（定期）と設定画面（手動ボタン）で共用する。
+// ネットワーク処理を含むので必ずバックグラウンドスレッドから呼ぶこと。
+object AppUpdater {
+    fun currentVersionCode(c: Context): Long {
+        val pi = c.packageManager.getPackageInfo(c.packageName, 0)
+        return if (Build.VERSION.SDK_INT >= 28) pi.longVersionCode
+               else @Suppress("DEPRECATION") pi.versionCode.toLong()
+    }
+
+    fun currentVersionName(c: Context): String =
+        c.packageManager.getPackageInfo(c.packageName, 0).versionName ?: "?"
+
+    // version.jsonを確認し、新版があればダウンロードして無言インストールする。
+    // 戻り値は画面表示用メッセージ。通信失敗等は例外を投げる。
+    fun checkAndInstall(c: Context): String {
+        val info = fetchJson(
+            "https://raw.githubusercontent.com/toromame8373/redmi-mdm/main/version.json")
+        val remoteCode = info.optLong("versionCode", -1)
+        val url = info.optString("url", "")
+        val sha256 = info.optString("sha256", "")
+        val currentCode = currentVersionCode(c)
+        Log.i("RedmiMDM", "update check current=$currentCode remote=$remoteCode")
+        if (remoteCode <= currentCode) return "最新です（versionCode $currentCode）"
+        if (url.isEmpty() || sha256.isEmpty())
+            throw Exception("version.jsonの内容が不正です")
+        val apk = downloadApk(c, url, sha256)
+        installApk(c, apk, remoteCode)
+        return "新しい版（versionCode $remoteCode）をダウンロードしてインストール中です"
+    }
+
+    private fun fetchJson(url: String): JSONObject {
+        val conn = URL(url).openConnection() as HttpURLConnection
+        conn.connectTimeout = 15_000; conn.readTimeout = 15_000
+        conn.setRequestProperty("Cache-Control", "no-cache")
+        val text = conn.inputStream.bufferedReader().readText()
+        return JSONObject(text)
+    }
+
+    private fun downloadApk(c: Context, url: String, expectedSha256: String): File {
+        val out = File(c.cacheDir, "update.apk")
+        val conn = URL(url).openConnection() as HttpURLConnection
+        conn.connectTimeout = 30_000; conn.readTimeout = 60_000
+        val digest = MessageDigest.getInstance("SHA-256")
+        conn.inputStream.use { input ->
+            FileOutputStream(out).use { fos ->
+                val buf = ByteArray(64 * 1024)
+                var total = 0L
+                while (true) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    total += n
+                    if (total > 100L * 1024 * 1024) throw Exception("apk too large")
+                    digest.update(buf, 0, n)
+                    fos.write(buf, 0, n)
+                }
+            }
+        }
+        val actual = digest.digest().joinToString("") { "%02x".format(it) }
+        if (!actual.equals(expectedSha256, ignoreCase = true)) {
+            out.delete()
+            throw Exception("sha256 mismatch")
+        }
+        val archive = c.packageManager.getPackageArchiveInfo(out.absolutePath, 0)
+            ?: throw Exception("invalid apk")
+        if (archive.packageName != c.packageName) {
+            out.delete(); throw Exception("package mismatch")
+        }
+        Log.i("RedmiMDM", "update apk downloaded sha256 ok size=${out.length()}")
+        return out
+    }
+
+    private fun installApk(c: Context, apk: File, remoteCode: Long) {
+        val installer = c.packageManager.packageInstaller
+        val params = PackageInstaller.SessionParams(
+            PackageInstaller.SessionParams.MODE_FULL_INSTALL)
+        params.setAppPackageName(c.packageName)
+        if (Build.VERSION.SDK_INT >= 31) {
+            params.setRequireUserAction(
+                PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
+        }
+        val sessionId = installer.createSession(params)
+        installer.openSession(sessionId).use { session ->
+            session.openWrite("redmi-mdm.apk", 0, apk.length()).use { os ->
+                FileInputStream(apk).use { it.copyTo(os) }
+                session.fsync(os)
+            }
+            val intent = Intent(c, InstallResultReceiver::class.java)
+                .setAction("com.zynpu.mdm.INSTALL_RESULT")
+            val pending = PendingIntent.getBroadcast(
+                c, sessionId, intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE)
+            session.commit(pending.intentSender)
+        }
+        Log.i("RedmiMDM", "update install committed versionCode=$remoteCode")
+    }
 }
 
 fun adminComponent(c: Context) = ComponentName(c, AdminReceiver::class.java)
@@ -342,9 +518,179 @@ class MessageActivity : Activity() {
 }
 
 class MainActivity : Activity() {
+    // この起動でTOTP認証を通ったかどうか。画面を閉じたら毎回認証し直し。
+    private var unlocked = false
+    private var enrolling = false // 登録画面表示中か（戻るボタンの扱い用）
+    private val handler = Handler(Looper.getMainLooper())
+
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
         grantOwnPermissions(this)
+        // サーバー未設定でも自動アップデート確認のためサービスを起動する
+        startForegroundService(Intent(this, MdmService::class.java))
+        when {
+            TotpGate.isEnabled(this) -> showLock()
+            Prefs.server(this).isEmpty() -> showSettings() // 初回セットアップ
+            else -> showEnroll() // 設定済みだがTOTP未登録（アップデート直後等）
+        }
+    }
+
+    override fun onDestroy() {
+        handler.removeCallbacksAndMessages(null)
+        super.onDestroy()
+    }
+
+    @Deprecated("deprecated")
+    override fun onBackPressed() {
+        // 登録画面からは、認証済み（再登録）の場合だけ設定画面へ戻れる。
+        // 未認証の初回登録では戻る＝アプリ終了（設定画面へは入れない）。
+        if (enrolling && unlocked) { enrolling = false; showSettings() }
+        else finish()
+    }
+
+    private fun codeField(): EditText = EditText(this).apply {
+        hint = "6桁コード"
+        inputType = InputType.TYPE_CLASS_NUMBER
+        filters = arrayOf(InputFilter.LengthFilter(6))
+        textSize = 24f
+        gravity = Gravity.CENTER
+    }
+
+    private fun screen(title: String, body: String): LinearLayout {
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setPadding(48, 48, 48, 48)
+        }
+        layout.addView(TextView(this).apply {
+            text = title; textSize = 22f
+            setPadding(0, 0, 0, 24)
+        })
+        layout.addView(TextView(this).apply {
+            text = body; textSize = 16f
+            setPadding(0, 0, 0, 24)
+        })
+        setContentView(ScrollView(this).apply { addView(layout) })
+        return layout
+    }
+
+    // ---- TOTPロック画面 ----
+    private fun showLock() {
+        enrolling = false
+        val layout = screen("認証が必要です",
+            "設定画面を開くには、Google Authenticator等の認証アプリに" +
+            "表示される6桁コードを入力してください。")
+        val field = codeField()
+        val status = TextView(this).apply { textSize = 15f; gravity = Gravity.CENTER }
+        val button = Button(this).apply { text = "ロック解除" }
+        button.setOnClickListener {
+            if (TotpGate.tryUnlock(this, field.text.toString())) {
+                unlocked = true
+                showSettings()
+            } else {
+                field.text.clear()
+                val remain = TotpGate.cooldownRemainingMs(this)
+                status.text = if (remain > 0)
+                    "失敗が続いたため待機中です（あと${(remain + 999) / 1000}秒）"
+                else "コードが違います（${TotpGate.failCount(this)}/${TotpGate.MAX_FAILS}回失敗）"
+                updateCooldownUi(button, status)
+            }
+        }
+        layout.addView(field)
+        layout.addView(button)
+        layout.addView(status)
+        updateCooldownUi(button, status)
+    }
+
+    private fun updateCooldownUi(button: Button, status: TextView) {
+        val remain = TotpGate.cooldownRemainingMs(this)
+        if (remain > 0) {
+            button.isEnabled = false
+            status.text = "失敗が続いたため待機中です（あと${(remain + 999) / 1000}秒）"
+            handler.postDelayed({ updateCooldownUi(button, status) }, 1000)
+        } else {
+            button.isEnabled = true
+            if (status.text.contains("待機中")) status.text = ""
+        }
+    }
+
+    // ---- TOTP登録画面 ----
+    private fun showEnroll(regenerate: Boolean = false) {
+        enrolling = true
+        val secret = TotpGate.pendingSecret(this, regenerate)
+        val uri = Totp.otpauthUri(secret, Build.MODEL)
+        val layout = screen("認証アプリの登録",
+            "設定画面の保護のため、Google Authenticator等の認証アプリへ" +
+            "登録してください。\n\n" +
+            "1. 認証アプリで「セットアップキーを入力」を選び、下の秘密鍵を入力" +
+            "（アカウント名は任意、キーの種類は「時間ベース」）\n" +
+            "2. 表示された6桁コードを下に入力して登録完了")
+        layout.addView(TextView(this).apply {
+            text = "秘密鍵（手入力用）"; textSize = 14f
+        })
+        layout.addView(TextView(this).apply {
+            text = Totp.grouped(secret); textSize = 20f
+            setTextIsSelectable(true); setPadding(0, 8, 0, 16)
+        })
+        layout.addView(Button(this).apply {
+            text = "秘密鍵をコピー"
+            setOnClickListener { copyToClipboard("totp-secret", secret) }
+        })
+        layout.addView(Button(this).apply {
+            text = "登録URIをコピー（otpauth://）"
+            setOnClickListener { copyToClipboard("totp-uri", uri) }
+        })
+        layout.addView(Button(this).apply {
+            text = "認証アプリで開く"
+            setOnClickListener {
+                try {
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(uri)))
+                } catch (e: Exception) {
+                    Toast.makeText(this@MainActivity,
+                        "認証アプリが見つかりません。秘密鍵を手入力してください",
+                        Toast.LENGTH_LONG).show()
+                }
+            }
+        })
+        layout.addView(TextView(this).apply {
+            text = "\n認証アプリに表示された6桁コードを入力してください"
+            textSize = 16f
+        })
+        val field = codeField()
+        layout.addView(field)
+        layout.addView(Button(this).apply {
+            text = "登録を完了する"
+            setOnClickListener {
+                if (TotpGate.confirmEnrollment(this@MainActivity,
+                        field.text.toString())) {
+                    unlocked = true
+                    enrolling = false
+                    Toast.makeText(this@MainActivity,
+                        "TOTPロックを有効化しました", Toast.LENGTH_SHORT).show()
+                    showSettings()
+                } else {
+                    field.text.clear()
+                    Toast.makeText(this@MainActivity,
+                        "コードが合いません。認証アプリの表示と端末の時刻を確認してください",
+                        Toast.LENGTH_LONG).show()
+                }
+            }
+        })
+        if (unlocked) {
+            layout.addView(Button(this).apply {
+                text = "キャンセル（今の登録のまま）"
+                setOnClickListener { enrolling = false; showSettings() }
+            })
+        }
+    }
+
+    private fun copyToClipboard(label: String, text: String) {
+        val cm = getSystemService(ClipboardManager::class.java)
+        cm.setPrimaryClip(ClipData.newPlainText(label, text))
+        Toast.makeText(this, "コピーしました", Toast.LENGTH_SHORT).show()
+    }
+
+    // ---- 設定画面 ----
+    private fun showSettings() {
+        enrolling = false
         val layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; setPadding(48, 48, 48, 48)
         }
@@ -374,11 +720,53 @@ class MainActivity : Activity() {
                     .putString("token", tokenField.text.toString().trim()).apply()
                 startForegroundService(Intent(this@MainActivity, MdmService::class.java))
                 Toast.makeText(this@MainActivity, "開始しました", Toast.LENGTH_SHORT).show()
+                // 初回設定の保存後はTOTP登録へ誘導する
+                if (!TotpGate.isEnabled(this@MainActivity) &&
+                    Prefs.server(this@MainActivity).isNotEmpty()) {
+                    showEnroll()
+                }
+            }
+        })
+        layout.addView(TextView(this).apply {
+            text = "\n現在のバージョン: v" + AppUpdater.currentVersionName(this@MainActivity) +
+                "（versionCode " + AppUpdater.currentVersionCode(this@MainActivity) + "）"
+            textSize = 16f
+        })
+        val updateStatus = TextView(this).apply { textSize = 15f }
+        layout.addView(Button(this).apply {
+            text = "アップデートを確認"
+            setOnClickListener {
+                isEnabled = false
+                updateStatus.text = "確認中…"
+                Thread {
+                    val msg = try {
+                        AppUpdater.checkAndInstall(this@MainActivity)
+                    } catch (e: Exception) {
+                        Log.w("RedmiMDM", "manual update check failed", e)
+                        "確認に失敗しました（通信環境を確認してください）"
+                    }
+                    runOnUiThread {
+                        updateStatus.text = msg
+                        isEnabled = true
+                        Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+                    }
+                }.start()
+            }
+        })
+        layout.addView(updateStatus)
+        layout.addView(TextView(this).apply {
+            text = "\n設定画面のTOTPロック: " +
+                if (TotpGate.isEnabled(this@MainActivity)) "有効" else "未登録"
+            textSize = 16f
+        })
+        layout.addView(Button(this).apply {
+            text = if (TotpGate.isEnabled(this@MainActivity))
+                "TOTPを再登録（新しい秘密鍵に変更）" else "TOTPを登録する"
+            setOnClickListener {
+                showEnroll(regenerate = TotpGate.isEnabled(this@MainActivity))
             }
         })
         setContentView(ScrollView(this).apply { addView(layout) })
-        // サーバー未設定でも自動アップデート確認のためサービスを起動する
-        startForegroundService(Intent(this, MdmService::class.java))
     }
 }
 
@@ -465,102 +853,17 @@ class MdmService : Service() {
         }
     }
 
-    // ---- 自動アップデート ----
-    // GitHubリポジトリ直下の version.json を見て、新しければAPKを
-    // ダウンロードしSHA256照合のうえPackageInstallerで無言インストールする。
+    // ---- 自動アップデート（起動時と6時間ごと） ----
     private fun checkUpdateIfDue() {
         val now = System.currentTimeMillis()
         if (now < nextUpdateCheckAt) return
         try {
-            val info = fetchJson(
-                "https://raw.githubusercontent.com/toromame8373/redmi-mdm/main/version.json")
-            val remoteCode = info.optLong("versionCode", -1)
-            val url = info.optString("url", "")
-            val sha256 = info.optString("sha256", "")
-            val currentCode = currentVersionCode()
-            Log.i("RedmiMDM", "update check current=$currentCode remote=$remoteCode")
-            if (remoteCode > currentCode && url.isNotEmpty() && sha256.isNotEmpty()) {
-                val apk = downloadApk(url, sha256)
-                installApk(apk, remoteCode)
-            }
+            AppUpdater.checkAndInstall(this)
             nextUpdateCheckAt = now + 6 * 60 * 60 * 1000L // 次回は6時間後
         } catch (e: Exception) {
             Log.w("RedmiMDM", "update failed, retry in 30min", e)
             nextUpdateCheckAt = now + 30 * 60 * 1000L
         }
-    }
-
-    private fun currentVersionCode(): Long {
-        val pi = packageManager.getPackageInfo(packageName, 0)
-        return if (Build.VERSION.SDK_INT >= 28) pi.longVersionCode
-               else @Suppress("DEPRECATION") pi.versionCode.toLong()
-    }
-
-    private fun fetchJson(url: String): JSONObject {
-        val conn = URL(url).openConnection() as HttpURLConnection
-        conn.connectTimeout = 15_000; conn.readTimeout = 15_000
-        conn.setRequestProperty("Cache-Control", "no-cache")
-        val text = conn.inputStream.bufferedReader().readText()
-        return JSONObject(text)
-    }
-
-    private fun downloadApk(url: String, expectedSha256: String): File {
-        val out = File(cacheDir, "update.apk")
-        val conn = URL(url).openConnection() as HttpURLConnection
-        conn.connectTimeout = 30_000; conn.readTimeout = 60_000
-        val digest = MessageDigest.getInstance("SHA-256")
-        conn.inputStream.use { input ->
-            FileOutputStream(out).use { fos ->
-                val buf = ByteArray(64 * 1024)
-                var total = 0L
-                while (true) {
-                    val n = input.read(buf)
-                    if (n < 0) break
-                    total += n
-                    if (total > 100L * 1024 * 1024) throw Exception("apk too large")
-                    digest.update(buf, 0, n)
-                    fos.write(buf, 0, n)
-                }
-            }
-        }
-        val actual = digest.digest().joinToString("") { "%02x".format(it) }
-        if (!actual.equals(expectedSha256, ignoreCase = true)) {
-            out.delete()
-            throw Exception("sha256 mismatch")
-        }
-        // パッケージ名とversionCodeが想定通りかも確認する
-        val archive = packageManager.getPackageArchiveInfo(out.absolutePath, 0)
-            ?: throw Exception("invalid apk")
-        if (archive.packageName != packageName) {
-            out.delete(); throw Exception("package mismatch")
-        }
-        Log.i("RedmiMDM", "update apk downloaded sha256 ok size=${out.length()}")
-        return out
-    }
-
-    private fun installApk(apk: File, remoteCode: Long) {
-        val installer = packageManager.packageInstaller
-        val params = PackageInstaller.SessionParams(
-            PackageInstaller.SessionParams.MODE_FULL_INSTALL)
-        params.setAppPackageName(packageName)
-        if (Build.VERSION.SDK_INT >= 31) {
-            params.setRequireUserAction(
-                PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
-        }
-        val sessionId = installer.createSession(params)
-        installer.openSession(sessionId).use { session ->
-            session.openWrite("redmi-mdm.apk", 0, apk.length()).use { os ->
-                FileInputStream(apk).use { it.copyTo(os) }
-                session.fsync(os)
-            }
-            val intent = Intent(this, InstallResultReceiver::class.java)
-                .setAction("com.zynpu.mdm.INSTALL_RESULT")
-            val pending = PendingIntent.getBroadcast(
-                this, sessionId, intent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE)
-            session.commit(pending.intentSender)
-        }
-        Log.i("RedmiMDM", "update install committed versionCode=$remoteCode")
     }
 
     private fun http(method: String, path: String, body: JSONObject?): JSONObject? {
@@ -633,6 +936,7 @@ class MdmService : Service() {
                     catch (e: Exception) { Log.w("RedmiMDM", "wipe failed", e) }
                 "ring" -> ringDevice()
                 "message" -> showAdminMessage(text)
+                "totp_reset" -> TotpGate.reset(this)
             }
         }
         val now = System.currentTimeMillis()
@@ -789,8 +1093,10 @@ class MdmService : Service() {
         body.put("model", Build.MODEL)
         body.put("android_version", Build.VERSION.RELEASE)
         body.put("security_patch", Build.VERSION.SECURITY_PATCH ?: "")
-        body.put("app_version_code", currentVersionCode())
+        body.put("app_version_code", AppUpdater.currentVersionCode(this))
         body.put("accessibility_running", BlockAccessibilityService.running)
+        // TOTPロックの有効/無効だけ報告する（秘密鍵は絶対に送らない）
+        body.put("totp_enabled", TotpGate.isEnabled(this))
         body.put("blocked_packages", JSONArray(
             (Prefs.get(this).getStringSet("blocked", emptySet()) ?: emptySet())
                 .toList()))
