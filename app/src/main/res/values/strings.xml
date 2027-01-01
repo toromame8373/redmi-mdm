@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="accessibility_description">制限対象アプリが起動されたらブロック画面を表示します（貸出管理）</string>
+</resources>
