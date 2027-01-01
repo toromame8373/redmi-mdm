@@ -436,6 +436,14 @@ function renderDiag(s){
     rows.push(diagRow('warn','端末の直近エラー',esc(rep.last_error)+(at?'（'+at+'）':''),
       'ポーリング失敗の記録です。続く場合は端末のTailscale接続を確認してください。'));
   }
+  if(rep.temp_unlock_pkg){
+    const at=rep.temp_unlock_at?new Date(rep.temp_unlock_at).toLocaleString():'';
+    const active=rep.temp_unlock_until&&rep.temp_unlock_until>Date.now();
+    rows.push(diagRow(active?'warn':'ok','ブロック一時解除（直近）',
+      esc(rep.temp_unlock_pkg)+(at?'（'+at+'）':'')+
+      (active?'・現在解除中（'+new Date(rep.temp_unlock_until).toLocaleTimeString()+'まで）':'・期限切れ'),
+      active?'TOTPコードで一時解除されています。期限が切れると再びブロックされます。':''));
+  }
   $('diag').innerHTML=rows.join('');
 }
 
@@ -486,7 +494,12 @@ async function refresh(){
     ['ブロック中',(rep.blocked_packages||[]).join(', ')||'なし'],
     ['アップデート確認',rep.update_check_result?
       esc(rep.update_check_result)+(rep.update_check_at?
-        '（'+new Date(rep.update_check_at).toLocaleString()+'）':''):'未実行']];
+        '（'+new Date(rep.update_check_at).toLocaleString()+'）':''):'未実行'],
+    ['ブロック一時解除',rep.temp_unlock_pkg?
+      esc(rep.temp_unlock_pkg)+(rep.temp_unlock_at?
+        '（'+new Date(rep.temp_unlock_at).toLocaleString()+'）':'')+
+        (rep.temp_unlock_until&&rep.temp_unlock_until>Date.now()?
+          ' <span class="pill ng">解除中</span>':''):'なし']];
   if(rep.lat!=null)rows.push(['位置',rep.lat+', '+rep.lon+'（精度'+Math.round(rep.accuracy||0)+'m） '+
     '<a target="_blank" href="https://www.openstreetmap.org/?mlat='+rep.lat+'&mlon='+rep.lon+'#map=16/'+rep.lat+'/'+rep.lon+'">地図で開く</a>']);
   $('status').innerHTML='<div class="kv">'+rows.map(r=>'<b>'+esc(r[0])+'</b><span>'+r[1]+'</span>').join('')+'</div>';
