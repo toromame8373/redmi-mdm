@@ -32,7 +32,7 @@ POLICY_DEFAULTS = {
     "always_on_vpn_lockdown": False,
 }
 BOOL_KEYS = [k for k, v in POLICY_DEFAULTS.items() if isinstance(v, bool)]
-COMMANDS = ("lock", "locate", "reboot", "wipe", "ring", "message", "totp_reset")
+COMMANDS = ("lock", "locate", "reboot", "wipe", "ring", "message", "totp_reset", "update_check")
 
 def load_config():
     with open(CONFIG_PATH) as f:
@@ -40,7 +40,7 @@ def load_config():
 
 def load_state():
     state = {"policy": dict(POLICY_DEFAULTS), "commands": [],
-             "last_report": None, "history": []}
+             "last_report": None, "history": [], "last_poll_at": None}
     if os.path.exists(STATE_PATH):
         with open(STATE_PATH) as f:
             saved = json.load(f)
@@ -168,6 +168,59 @@ td a{color:#60a5fa;text-decoration:none}
   transition:transform .3s;z-index:50;max-width:92vw;text-align:center}
 #toast.show{transform:translate(-50%,0)}
 details summary{cursor:pointer;font-size:14px;color:var(--muted);padding:6px 0}
+/* ---- セクション見出し・要約チップ ---- */
+.sect{display:flex;align-items:center;gap:10px;margin:26px 2px 2px}
+.sect .ic{font-size:20px;width:38px;height:38px;display:flex;align-items:center;justify-content:center;
+  background:#16263f;border:1px solid var(--line);border-radius:12px;flex:none}
+.sect h2{font-size:17px;margin:0}
+.sect .desc{font-size:12px;color:var(--muted)}
+.chips{display:flex;flex-wrap:wrap;gap:8px;margin-top:14px}
+.chip{padding:7px 12px;border-radius:999px;font-size:13px;font-weight:700;
+  background:#0a1120;border:1px solid var(--line);color:var(--muted)}
+.chip b{color:var(--text)}
+.chip.ok{border-color:rgba(34,197,94,.5);color:#4ade80}
+.chip.warn{border-color:rgba(245,158,11,.55);color:#fbbf24}
+.chip.ng{border-color:rgba(239,68,68,.55);color:#f87171}
+/* ---- 接続診断 ---- */
+.diag{display:flex;gap:12px;padding:12px 2px;border-bottom:1px solid rgba(36,54,90,.55)}
+.diag:last-child{border-bottom:0}
+.diag .dot{width:14px;height:14px;border-radius:50%;flex:none;margin-top:4px;background:#64748b}
+.diag.ok .dot{background:#22c55e;box-shadow:0 0 10px rgba(34,197,94,.7)}
+.diag.warn .dot{background:#f59e0b;box-shadow:0 0 10px rgba(245,158,11,.7)}
+.diag.ng .dot{background:#ef4444;box-shadow:0 0 10px rgba(239,68,68,.7)}
+.diag .t{font-weight:700;font-size:15px}
+.diag .v{font-size:13px;color:var(--muted);margin-top:1px;word-break:break-all}
+.diag .hint{font-size:13px;color:#fbbf24;margin-top:5px;line-height:1.55}
+.diag.ng .hint{color:#fca5a5}
+/* ---- 確認モーダル ---- */
+#modalback{position:fixed;inset:0;background:rgba(2,6,16,.72);backdrop-filter:blur(4px);
+  z-index:100;display:none;align-items:flex-end;justify-content:center}
+#modalback.show{display:flex}
+#modal{width:100%;max-width:520px;background:linear-gradient(180deg,#1a2a47,#121f38);
+  border:1px solid var(--line);border-bottom:0;border-radius:24px 24px 0 0;
+  padding:24px 20px calc(20px + env(safe-area-inset-bottom));text-align:center;
+  animation:slideup .22s ease-out}
+@keyframes slideup{from{transform:translateY(40px);opacity:.4}to{transform:none;opacity:1}}
+#modal .mic{font-size:44px;line-height:1.1}
+#modal h3{font-size:20px;margin:10px 0 6px}
+#modal .mdesc{font-size:14px;color:var(--muted);line-height:1.65;white-space:pre-line}
+#modal .mtarget{margin:14px 0 2px;padding:11px;border-radius:12px;background:#0a1120;
+  border:1px solid var(--line);font-size:14px;word-break:break-all}
+#modal.danger{border-color:rgba(239,68,68,.6)}
+#modal.danger h3{color:#f87171}
+#modal.warnlvl{border-color:rgba(245,158,11,.6)}
+#modal.warnlvl h3{color:#fbbf24}
+#modal input{margin-top:14px;text-align:center;font-size:17px;letter-spacing:.2em}
+.mbtns{display:grid;grid-template-columns:1fr 1.4fr;gap:12px;margin-top:20px}
+.mbtns button{padding:17px 8px;font-size:16px;border-radius:16px}
+.mbtns .cancel{background:#26365a;color:var(--text);box-shadow:none}
+#modal.danger .ok{background:linear-gradient(180deg,#f05252,#dc2626);
+  box-shadow:0 4px 16px rgba(220,38,38,.45)}
+#modal.warnlvl .ok{background:linear-gradient(180deg,#f5a623,#d97706);
+  box-shadow:0 4px 16px rgba(217,119,6,.4)}
+@media(min-width:560px){#modalback{align-items:center;padding:20px}
+  #modal{border-radius:24px;border-bottom:1px solid var(--line)}}
+
 </style>
 </head>
 <body>
@@ -178,36 +231,50 @@ details summary{cursor:pointer;font-size:14px;color:var(--muted);padding:6px 0}
 </div></header>
 <div class="wrap">
 
-<div class="card"><h2>認証</h2>
+<div class="sect"><div class="ic">🔐</div><div><h2>認証</h2>
+  <div class="desc">管理トークンでこの画面を有効化</div></div></div>
+<div class="card">
   <input id="tok" type="password" placeholder="管理トークン" autocomplete="current-password">
-  <button class="wide" onclick="save()">保存して読み込み</button>
+  <button class="wide" onclick="askSaveToken()">保存して読み込み</button>
   <p class="small">トークンはこの端末のブラウザ内にだけ保存されます。ホーム画面に追加するとアプリのように開けます。</p>
 </div>
 
-<div class="card"><h2>端末状態</h2>
+<div class="sect"><div class="ic">📱</div><div><h2>端末状態</h2>
+  <div class="desc">接続・電池・位置の現在値</div></div></div>
+<div class="card">
   <div id="hero"></div>
+  <div class="chips" id="chips"></div>
   <div id="status">読み込み中…</div>
   <div id="map"></div>
 </div>
 
-<div class="card"><h2>操作（コマンド送信）</h2>
+<div class="sect"><div class="ic">🩺</div><div><h2>接続診断</h2>
+  <div class="desc">繋がらない原因を項目ごとに表示</div></div></div>
+<div class="card"><div id="diag">診断中…</div></div>
+
+<div class="sect"><div class="ic">🎛️</div><div><h2>操作（コマンド送信）</h2>
+  <div class="desc">実行前に必ず確認画面が出ます</div></div></div>
+<div class="card">
   <div class="btns">
-    <button onclick="cmd('locate')">📍 今すぐ位置取得</button>
-    <button onclick="cmd('ring')">🔔 音を鳴らす</button>
-    <button class="sub" onclick="if(confirm('遠隔ロックしますか？'))cmd('lock')">🔒 遠隔ロック</button>
-    <button class="sub" onclick="if(confirm('再起動しますか？'))cmd('reboot')">🔄 再起動</button>
+    <button onclick="askCmd('locate')">📍 今すぐ位置取得</button>
+    <button onclick="askCmd('ring')">🔔 音を鳴らす</button>
+    <button class="sub" onclick="askCmd('lock')">🔒 遠隔ロック</button>
+    <button class="sub" onclick="askCmd('reboot')">🔄 再起動</button>
+    <button class="sub" onclick="askCmd('update_check')">⬆️ アップデートを確認させる</button>
   </div>
   <label class="flabel">メッセージ送信（端末に全画面表示）</label>
   <input id="msgtext" type="text" placeholder="表示する文面">
-  <button class="wide" onclick="sendMessage()">メッセージを送る</button>
+  <button class="wide" onclick="askMessage()">メッセージを送る</button>
   <p class="small">指示は端末の次回ポーリング（最大約60秒）で実行されます。</p>
-  <button class="sub wide" onclick="totpReset()">🔑 設定画面のTOTPロックをリセット</button>
+  <button class="sub wide" onclick="askCmd('totp_reset')">🔑 設定画面のTOTPロックをリセット</button>
   <p class="small">認証アプリを失くしたとき用。次に端末で貸出管理アプリを開くと
   TOTPの再登録画面になります（それまでは設定画面に入れません）。</p>
-  <button class="danger" onclick="wipe()">初期化（ワイプ）</button>
+  <button class="danger" onclick="askCmd('wipe')">⚠️ 初期化（ワイプ）</button>
 </div>
 
-<div class="card"><h2>アプリ制限（ブロック画面対象）</h2>
+<div class="sect"><div class="ic">🚫</div><div><h2>アプリ制限</h2>
+  <div class="desc">起動するとブロック画面が出るアプリ</div></div></div>
+<div class="card">
   <p class="small">チェックしたアプリは、起動するとブロック画面が出てホームへ戻されます。
   自アプリ・設定・電話・ランチャーは自動で除外されます。</p>
   <input id="appfilter" type="text" placeholder="🔎 アプリ名・パッケージ名で絞り込み" oninput="renderApps()">
@@ -217,7 +284,9 @@ details summary{cursor:pointer;font-size:14px;color:var(--muted);padding:6px 0}
   <textarea id="blocked_extra" rows="3"></textarea>
 </div>
 
-<div class="card"><h2>ポリシー</h2>
+<div class="sect"><div class="ic">⚙️</div><div><h2>ポリシー</h2>
+  <div class="desc">制限・禁止項目と各種設定</div></div></div>
+<div class="card">
   <div id="policies"></div>
   <label class="flabel">位置送信間隔（秒、最小60）</label>
   <input id="location_interval_sec" type="number" min="60">
@@ -227,13 +296,26 @@ details summary{cursor:pointer;font-size:14px;color:var(--muted);padding:6px 0}
   <input id="always_on_vpn_package" type="text">
   <p class="small">常時接続VPNは、インストール済みのパッケージ名でないと端末側で無視されます。
   間違えると管理サーバーへ届かなくなる恐れがあるので注意。</p>
-  <button class="wide" onclick="savePolicy()">ポリシーとアプリ制限を保存</button>
+  <button class="wide" onclick="askSavePolicy()">ポリシーとアプリ制限を保存</button>
 </div>
 
-<div class="card"><h2>位置情報履歴</h2><div id="history">-</div></div>
+<div class="sect"><div class="ic">🗺️</div><div><h2>位置情報履歴</h2>
+  <div class="desc">新しい順に最大500件</div></div></div>
+<div class="card"><div id="history">-</div></div>
 
 </div>
 <div id="toast"></div>
+<div id="modalback"><div id="modal" role="alertdialog" aria-modal="true">
+  <div class="mic" id="mic"></div>
+  <h3 id="mtitle"></h3>
+  <div class="mdesc" id="mdesc"></div>
+  <div class="mtarget" id="mtarget" style="display:none"></div>
+  <input id="minput" type="text" style="display:none" autocomplete="off">
+  <div class="mbtns">
+    <button class="cancel" id="mcancel">キャンセル</button>
+    <button class="ok" id="mok">実行する</button>
+  </div>
+</div></div>
 <script>
 const $=id=>document.getElementById(id);
 const POLICY_LABELS=[
@@ -270,12 +352,104 @@ function agoText(sec){
   if(sec<3600)return Math.floor(sec/60)+'分前';
   if(sec<86400)return Math.floor(sec/3600)+'時間前';
   return Math.floor(sec/86400)+'日前';}
+
+// ---- 接続診断 ----
+let diagFetch={state:'unknown',at:null}; // ok / auth / down
+function diagRow(level,title,value,hint){
+  return '<div class="diag '+level+'"><div class="dot"></div><div>'+
+    '<div class="t">'+esc(title)+'</div><div class="v">'+value+'</div>'+
+    (hint?'<div class="hint">'+esc(hint)+'</div>':'')+'</div></div>';
+}
+function renderDiag(s){
+  const rep=(s&&s.last_report)||{};
+  const now=Date.now()/1000;
+  const rows=[];
+  if(diagFetch.state==='down'){
+    rows.push(diagRow('ng','管理サーバー到達','接続できません',
+      '対処: この端末がTailscaleに接続しているか、サーバー（OCI）が起動しているか確認してください。'));
+    rows.push(diagRow('warn','admin_token認証','未確認（サーバー不通のため）',''));
+  }else if(diagFetch.state==='auth'){
+    rows.push(diagRow('ok','管理サーバー到達','応答あり',''));
+    rows.push(diagRow('ng','admin_token認証','認証失敗（401）',
+      '対処: 管理トークンが正しいか確認してください。OCIの ~/redmi-mdm/config.json の admin_token です。'));
+  }else{
+    rows.push(diagRow('ok','管理サーバー到達','応答あり',''));
+    rows.push(diagRow('ok','admin_token認証','成功',''));
+  }
+  const ago=rep.received_at?Math.max(0,Math.round(now-rep.received_at)):null;
+  if(ago==null){
+    rows.push(diagRow('ng','端末の最終報告','まだ一度も届いていません',
+      '対処: 端末で貸出管理アプリにサーバーURLと端末トークンを保存し、Tailscaleが接続中か確認してください。'));
+  }else if(ago<180){
+    rows.push(diagRow('ok','端末の最終報告',agoText(ago)+'（正常）',''));
+  }else if(ago<900){
+    rows.push(diagRow('warn','端末の最終報告',agoText(ago),
+      '考えられる原因: 端末のTailscale接続切れ、電池最適化でアプリ停止、圏外。端末画面でVPNアイコンと貸出管理の通知を確認してください。'));
+  }else{
+    rows.push(diagRow('ng','端末の最終報告',agoText(ago)+'（途絶）',
+      '対処: 端末の電源・Tailscale常時接続・電池最適化の除外・貸出管理アプリが停止していないか確認してください。'));
+  }
+  const pollAgo=(s&&s.last_poll_at)?Math.max(0,Math.round(now-s.last_poll_at)):null;
+  if(pollAgo==null){
+    rows.push(diagRow('ng','最終ポーリング','記録なし',
+      '端末が一度もコマンド取得に来ていません。サーバーURL・端末トークン・Tailscale接続を確認してください。'));
+  }else if(pollAgo<180){
+    rows.push(diagRow('ok','最終ポーリング',agoText(pollAgo)+'（コマンドは約60秒以内に届きます）',''));
+  }else{
+    rows.push(diagRow(pollAgo<900?'warn':'ng','最終ポーリング',agoText(pollAgo),
+      'コマンドが端末に届いていない可能性があります。端末のTailscale接続とアプリ停止を疑ってください。'));
+  }
+  if(rep.loc_time){
+    const locAgo=Math.max(0,Math.round(now-rep.loc_time/1000));
+    const acc=rep.accuracy!=null?'精度 約'+Math.round(rep.accuracy)+'m':'精度不明';
+    if(locAgo<900&&rep.accuracy!=null&&rep.accuracy<=100){
+      rows.push(diagRow('ok','位置情報',agoText(locAgo)+'取得・'+acc,''));
+    }else{
+      rows.push(diagRow(locAgo<3600?'warn':'ng','位置情報',agoText(locAgo)+'取得・'+acc,
+        '対処: 位置情報の許可が「常に許可」になっているか、端末の位置情報（GPS）がオンか確認してください。'));
+    }
+  }else{
+    rows.push(diagRow('warn','位置情報','まだ取得できていません',
+      '対処: 位置情報の許可（常に許可）と端末の位置情報オンを確認してください。'));
+  }
+  rows.push(diagRow(rep.device_owner?'ok':'ng','デバイスオーナー',
+    rep.device_owner?'有効':'無効',
+    rep.device_owner?'':'完全管理になっていません。QRプロビジョニングからやり直しが必要です。'));
+  rows.push(diagRow(rep.accessibility_running?'ok':'warn','ブロック画面サービス',
+    rep.accessibility_running?'動作中':'停止中（suspendで代替中）',
+    rep.accessibility_running?'':'ブロックは効いていますが画面表示なしです。端末のユーザー補助設定で貸出管理が有効か確認してください。'));
+  rows.push(diagRow(rep.totp_enabled?'ok':'warn','設定画面TOTP',
+    rep.totp_enabled?'有効':'未登録',
+    rep.totp_enabled?'':'端末で貸出管理アプリを開いてTOTP登録を済ませてください。'));
+  if(rep.update_check_result){
+    const failed=String(rep.update_check_result).startsWith('失敗');
+    const at=rep.update_check_at?new Date(rep.update_check_at).toLocaleString():'';
+    rows.push(diagRow(failed?'ng':'ok','アップデート確認',
+      esc(rep.update_check_result)+(at?'（'+at+'）':''),
+      failed?'対処: 端末のインターネット接続（GitHub到達）を確認し、「アップデートを確認させる」を再実行してください。':''));
+  }else{
+    rows.push(diagRow('warn','アップデート確認','結果がまだありません',
+      '「アップデートを確認させる」を実行すると結果がここに出ます。'));
+  }
+  if(rep.last_error){
+    const at=rep.last_error_at?new Date(rep.last_error_at).toLocaleString():'';
+    rows.push(diagRow('warn','端末の直近エラー',esc(rep.last_error)+(at?'（'+at+'）':''),
+      'ポーリング失敗の記録です。続く場合は端末のTailscale接続を確認してください。'));
+  }
+  $('diag').innerHTML=rows.join('');
+}
+
 async function refresh(){
   let r;
   try{r=await fetch('/api/admin/status',{headers:headers()});}
-  catch(e){$('connbadge').textContent='サーバー不通';$('connbadge').className='badge off';return;}
-  if(!r.ok){$('status').textContent='認証エラー（管理トークンを確認）';
-    $('connbadge').textContent='認証エラー';$('connbadge').className='badge off';return;}
+  catch(e){diagFetch={state:'down',at:Date.now()};
+    $('connbadge').textContent='サーバー不通';$('connbadge').className='badge off';
+    renderDiag(null);return;}
+  if(!r.ok){diagFetch={state:'auth',at:Date.now()};
+    $('status').textContent='認証エラー（管理トークンを確認）';
+    $('connbadge').textContent='認証エラー';$('connbadge').className='badge off';
+    renderDiag(null);return;}
+  diagFetch={state:'ok',at:Date.now()};
   const s=await r.json(), rep=s.last_report||{};
   const agoSec=rep.received_at?Math.max(0,Math.round(Date.now()/1000-rep.received_at)):null;
   const online=agoSec!=null&&agoSec<180;
@@ -293,6 +467,14 @@ async function refresh(){
       '<div class="lbl">'+(rep.charging?'⚡ 充電中':'電池残量')+'</div>'+
       '<div class="gauge"><i class="'+(batt<=20?'low':batt<=50?'mid':'')+
       '" style="width:'+batt+'%"></i></div></div>':'')+'</div>';
+  const blockedCount=(rep.blocked_packages||[]).length;
+  $('chips').innerHTML=
+    '<span class="chip '+(online?'ok':'ng')+'">'+(online?'● 接続中':'● 未接続')+'</span>'+
+    (batt!=null?'<span class="chip '+(batt<=20?'ng':batt<=50?'warn':'ok')+'">電池 <b>'+batt+'%</b>'+(rep.charging?' ⚡':'')+'</span>':'')+
+    '<span class="chip '+(blockedCount?'warn':'')+'">ブロック中 <b>'+blockedCount+'件</b></span>'+
+    '<span class="chip">管理アプリ <b>v'+(rep.app_version_code??'-')+'</b></span>'+
+    (agoSec!=null?'<span class="chip '+(agoSec<180?'ok':agoSec<900?'warn':'ng')+'">最終報告 <b>'+agoText(agoSec)+'</b></span>':'');
+  renderDiag(s);
   let rows=[
     ['デバイスオーナー',rep.device_owner?'<span class="pill ok">有効</span>':'<span class="pill ng">無効</span>'],
     ['管理アプリ版','versionCode '+(rep.app_version_code??'-')],
@@ -301,7 +483,10 @@ async function refresh(){
     ['設定画面TOTP',rep.totp_enabled?'<span class="pill ok">有効</span>':
       '<span class="pill ng">未登録</span>'],
     ['ストレージ',rep.storage_free_gb!=null?('空き '+rep.storage_free_gb+'GB / '+rep.storage_total_gb+'GB'):'-'],
-    ['ブロック中',(rep.blocked_packages||[]).join(', ')||'なし']];
+    ['ブロック中',(rep.blocked_packages||[]).join(', ')||'なし'],
+    ['アップデート確認',rep.update_check_result?
+      esc(rep.update_check_result)+(rep.update_check_at?
+        '（'+new Date(rep.update_check_at).toLocaleString()+'）':''):'未実行']];
   if(rep.lat!=null)rows.push(['位置',rep.lat+', '+rep.lon+'（精度'+Math.round(rep.accuracy||0)+'m） '+
     '<a target="_blank" href="https://www.openstreetmap.org/?mlat='+rep.lat+'&mlon='+rep.lon+'#map=16/'+rep.lat+'/'+rep.lon+'">地図で開く</a>']);
   $('status').innerHTML='<div class="kv">'+rows.map(r=>'<b>'+esc(r[0])+'</b><span>'+r[1]+'</span>').join('')+'</div>';
@@ -323,8 +508,7 @@ async function refresh(){
     $('always_on_vpn_package').value=s.policy.always_on_vpn_package||'';
     blockedSet=new Set(s.policy.blocked_packages||[]);
     const known=new Set(allApps.map(a=>a.pkg));
-    $('blocked_extra').value=[...blockedSet].filter(p=>!known.has(p)).join('
-');
+    $('blocked_extra').value=[...blockedSet].filter(p=>!known.has(p)).join('\\n');
   }
   renderApps();
 }
@@ -339,6 +523,96 @@ function renderApps(){
     ||'<div class="small" style="padding:12px">'+(allApps.length?'該当なし':'アプリ一覧がまだ届いていません')+'</div>';
   $('appcount').textContent='ブロック対象 '+blockedSet.size+' 件 / 全 '+allApps.length+' アプリ';
 }
+
+// ---- 確認モーダル（全操作共通） ----
+let modalResolve=null;
+function showConfirm(o){
+  return new Promise(resolve=>{
+    modalResolve=resolve;
+    const m=$('modal');
+    m.className=o.level||'';
+    $('mic').textContent=o.icon||'❓';
+    $('mtitle').textContent=o.title||'確認';
+    $('mdesc').textContent=o.desc||'';
+    const tg=$('mtarget');
+    if(o.target){tg.style.display='block';tg.textContent=o.target;}
+    else tg.style.display='none';
+    const inp=$('minput');
+    if(o.input){inp.style.display='block';inp.value='';inp.placeholder=o.input;}
+    else inp.style.display='none';
+    $('mok').textContent=o.okLabel||'実行する';
+    $('modalback').classList.add('show');
+    if(o.input)setTimeout(()=>inp.focus(),80);
+  });
+}
+function closeModal(val){
+  $('modalback').classList.remove('show');
+  if(modalResolve){const r=modalResolve;modalResolve=null;r(val);}
+}
+$('mcancel').onclick=()=>closeModal(false);
+$('mok').onclick=()=>{
+  const inp=$('minput');
+  if(inp.style.display!=='none'&&inp.value.trim()!==inp.placeholder){
+    toast('確認のため '+inp.placeholder+' と入力してください');inp.focus();return;
+  }
+  closeModal(true);
+};
+$('modalback').addEventListener('click',e=>{if(e.target.id==='modalback')closeModal(false);});
+document.addEventListener('keydown',e=>{
+  if(e.key==='Escape'&&$('modalback').classList.contains('show'))closeModal(false);
+  if(e.key==='Enter'&&$('modalback').classList.contains('show'))$('mok').click();
+});
+const CMD_INFO={
+  locate:{icon:'📍',title:'今すぐ位置取得',level:'',
+    desc:'端末に現在の位置情報を送信させます。\n端末の次回ポーリング（最大約60秒）で実行されます。',okLabel:'位置取得する'},
+  ring:{icon:'🔔',title:'音を鳴らす',level:'warnlvl',
+    desc:'端末でアラーム音量最大の音を約10秒鳴らします。\n周囲に人がいる場合は注意してください。',okLabel:'音を鳴らす'},
+  lock:{icon:'🔒',title:'遠隔ロック',level:'warnlvl',
+    desc:'端末画面を即座にロックします。\n解除には端末のロック解除操作が必要です。',okLabel:'ロックする'},
+  reboot:{icon:'🔄',title:'再起動',level:'warnlvl',
+    desc:'端末を再起動します。\n起動直後は数分間、管理サーバーと通信できません。',okLabel:'再起動する'},
+  update_check:{icon:'⬆️',title:'アップデートを確認させる',level:'',
+    desc:'端末に今すぐアップデート確認を実行させます。\n新しい版があれば自動でダウンロード・インストールされます。\n結果は接続診断に表示されます。',okLabel:'確認させる'},
+  totp_reset:{icon:'🔑',title:'TOTPロックをリセット',level:'warnlvl',
+    desc:'端末の設定画面TOTPロックを解除し、再登録状態に戻します。\n次に端末で貸出管理アプリを開くまで設定画面には入れません。',okLabel:'リセットする'},
+  wipe:{icon:'⚠️',title:'初期化（ワイプ）',level:'danger',
+    desc:'端末を工場出荷状態に初期化します。\n端末内のデータはすべて消え、元に戻せません。\n完全管理の再セットアップも必要になります。',
+    okLabel:'初期化する',input:'WIPE'},
+};
+async function askCmd(c){
+  const info=CMD_INFO[c];if(!info)return;
+  if(await showConfirm(info))cmd(c);
+}
+async function askMessage(){
+  const t=$('msgtext').value.trim();
+  if(!t){toast('メッセージ文面を入力してください');return;}
+  if(await showConfirm({icon:'💬',title:'メッセージ送信',level:'',
+    desc:'この文面を端末に全画面表示します。',target:'「'+t+'」',okLabel:'送信する'}))
+    cmd('message',t);
+}
+async function askSaveToken(){
+  if(await showConfirm({icon:'🔐',title:'管理トークンを保存',level:'',
+    desc:'入力した管理トークンをこのブラウザに保存し、\n端末状態を読み込みます。',okLabel:'保存する'}))
+    save();
+}
+async function askSavePolicy(){
+  renderApps();
+  const extra=$('blocked_extra').value.split('\n').map(x=>x.trim()).filter(Boolean);
+  const blocked=new Set([...blockedSet,...extra]);
+  const on=BOOLS.filter(k=>$(k).checked)
+    .map(k=>(POLICY_LABELS.find(p=>p[0]===k)||[])[1]);
+  const vpn=$('always_on_vpn_package').value.trim();
+  if(await showConfirm({icon:'⚙️',title:'ポリシーとアプリ制限を保存',
+    level:vpn?'warnlvl':'',
+    desc:'次の内容を端末へ反映します（次回ポーリング時）。'+
+      (vpn?'\n⚠️ 常時接続VPNを指定しています。パッケージ名が違うと管理サーバーへ届かなくなる恐れがあります。':''),
+    target:'ブロック対象: '+blocked.size+'件\n有効な制限: '+(on.length?on.join('、'):'なし')+
+      '\n位置送信間隔: '+$('location_interval_sec').value+'秒'+
+      (vpn?'\n常時接続VPN: '+vpn:''),
+    okLabel:'保存する'}))
+    savePolicy();
+}
+
 async function cmd(c,text){
   try{
     const r=await fetch('/api/admin/command',{method:'POST',headers:headers(),
@@ -346,20 +620,9 @@ async function cmd(c,text){
     toast(r.ok?'送信しました: '+c:'送信失敗（認証確認）');
   }catch(e){toast('送信失敗（サーバー不通）');}
 }
-function sendMessage(){const t=$('msgtext').value.trim();if(t)cmd('message',t);}
-function totpReset(){
-  if(!confirm('端末の設定画面TOTPロックをリセットしますか？\n次にアプリを開いたときに再登録が必要になります。'))return;
-  cmd('totp_reset');
-}
-function wipe(){
-  if(!confirm('端末を初期化します。本当に実行しますか？'))return;
-  if(prompt('確認のため WIPE と入力')!=='WIPE')return;
-  cmd('wipe');
-}
 async function savePolicy(){
   renderApps();
-  const extra=$('blocked_extra').value.split('
-').map(x=>x.trim()).filter(Boolean);
+  const extra=$('blocked_extra').value.split('\\n').map(x=>x.trim()).filter(Boolean);
   const body={blocked_packages:[...new Set([...blockedSet,...extra])],
     location_interval_sec:parseInt($('location_interval_sec').value)||300,
     max_time_to_lock_sec:parseInt($('max_time_to_lock_sec').value)||0,
@@ -531,6 +794,7 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/device/poll":
             if not token_ok(self.headers.get("Authorization"), CONFIG["device_token"]):
                 return self.send_json({"error": "unauthorized"}, 401)
+            STATE["last_poll_at"] = int(time.time())
             cmds = STATE["commands"]
             STATE["commands"] = []
             save_state(STATE)
@@ -540,6 +804,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json({"error": "unauthorized"}, 401)
             self.send_json({"policy": STATE["policy"],
                             "last_report": STATE["last_report"],
+                            "last_poll_at": STATE.get("last_poll_at"),
+                            "server_time": int(time.time()),
                             "history": STATE.get("history") or []})
         else:
             self.send_json({"error": "not found"}, 404)
