@@ -9,8 +9,17 @@ import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
 import android.location.Location
 import android.location.LocationManager
+import android.media.AudioManager
 import android.os.*
+import android.provider.Settings
 import android.util.Log
+import android.view.Gravity
+import android.view.KeyEvent
+import android.view.View
+import android.view.WindowManager
+import android.view.accessibility.AccessibilityEvent
+import android.accessibilityservice.AccessibilityService
+import android.graphics.Color
 import android.widget.*
 import org.json.JSONArray
 import org.json.JSONObject
@@ -103,8 +112,232 @@ fun grantOwnPermissions(c: Context) {
                 Log.w("RedmiMDM", "grant $p failed", e)
             }
         }
+        // オーバーレイ（他のアプリの上に表示）も自動許可を試みる。
+        // ブロック画面自体はアクセシビリティオーバーレイで出すため必須ではない。
+        try {
+            d.setPermissionGrantState(admin, c.packageName,
+                Manifest.permission.SYSTEM_ALERT_WINDOW,
+                DevicePolicyManager.PERMISSION_GRANT_STATE_GRANTED)
+        } catch (e: Exception) {
+            Log.w("RedmiMDM", "grant SYSTEM_ALERT_WINDOW failed", e)
+        }
     } catch (e: Exception) {
         Log.w("RedmiMDM", "grantOwnPermissions failed", e)
+    }
+    ensureAccessibilityEnabled(c)
+}
+
+// ブロック画面用AccessibilityServiceをデバイスオーナー権限で自動有効化する。
+// 既存の有効化済みサービスは消さずに自分の分だけ足す。
+fun ensureAccessibilityEnabled(c: Context) {
+    try {
+        val d = dpm(c); val admin = adminComponent(c)
+        if (!d.isDeviceOwnerApp(c.packageName)) return
+        val comp = ComponentName(c, BlockAccessibilityService::class.java)
+            .flattenToString()
+        val current = Settings.Secure.getString(c.contentResolver,
+            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES) ?: ""
+        val entries = current.split(':').filter { it.isNotEmpty() }.toMutableSet()
+        if (comp !in entries) {
+            entries.add(comp)
+            d.setSecureSetting(admin,
+                Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+                entries.joinToString(":"))
+            Log.i("RedmiMDM", "accessibility service enabled via DPM")
+        }
+        d.setSecureSetting(admin, Settings.Secure.ACCESSIBILITY_ENABLED, "1")
+    } catch (e: Exception) {
+        Log.w("RedmiMDM", "ensureAccessibilityEnabled failed", e)
+    }
+}
+
+// ブロック対象にされても絶対に弾かないパッケージ（自アプリ・設定・電話・
+// システムUI・ランチャー等）。誤って入れられても端末が使えなくならないため。
+fun isExemptPackage(c: Context, pkg: String): Boolean {
+    if (pkg == c.packageName) return true
+    val exempt = setOf(
+        "com.android.settings", "com.miui.securitycenter",
+        "com.android.dialer", "com.google.android.dialer",
+        "com.android.phone", "com.android.server.telecom",
+        "com.android.systemui", "com.android.emergency",
+        "com.android.packageinstaller",
+        "com.google.android.packageinstaller",
+        "com.miui.packageinstaller")
+    if (pkg in exempt) return true
+    // ホームアプリ（ランチャー）は弾かない
+    try {
+        val home = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+        val resolved = c.packageManager.resolveActivity(home, 0)
+        if (resolved?.activityInfo?.packageName == pkg) return true
+    } catch (e: Exception) { }
+    return false
+}
+
+// 制限対象アプリが前面に来たら全画面オーバーレイで覆い、ホームへ追い出す。
+class BlockAccessibilityService : AccessibilityService() {
+    companion object { @Volatile var running = false }
+    private var overlay: View? = null
+    private var overlayPkg: String? = null
+    private var lastBlockAt = 0L
+
+    override fun onServiceConnected() {
+        running = true
+        Log.i("RedmiMDM", "BlockAccessibilityService connected")
+    }
+
+    override fun onUnbind(intent: Intent?): Boolean {
+        running = false
+        removeOverlay()
+        return super.onUnbind(intent)
+    }
+
+    override fun onInterrupt() { }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (event?.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
+        val pkg = event.packageName?.toString() ?: return
+        if (pkg == packageName) return
+        val blocked = Prefs.get(this).getStringSet("blocked", emptySet())
+            ?: emptySet()
+        if (pkg in blocked && !isExemptPackage(this, pkg)) {
+            val now = System.currentTimeMillis()
+            if (overlayPkg == pkg && now - lastBlockAt < 1000) return
+            lastBlockAt = now
+            Log.i("RedmiMDM", "blocked app foreground: $pkg")
+            showOverlay(pkg)
+        } else if (overlay != null && pkg != overlayPkg) {
+            // 別のアプリ（ホーム等）へ移ったらオーバーレイを外す
+            removeOverlay()
+        }
+    }
+
+    private fun appLabel(pkg: String): String = try {
+        val ai = packageManager.getApplicationInfo(pkg, 0)
+        packageManager.getApplicationLabel(ai).toString()
+    } catch (e: Exception) { pkg }
+
+    private fun showOverlay(pkg: String) {
+        removeOverlay()
+        overlayPkg = pkg
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(64, 64, 64, 64)
+            setBackgroundColor(Color.rgb(24, 24, 28))
+            isFocusable = true; isFocusableInTouchMode = true
+            setOnKeyListener { _, keyCode, ev ->
+                if (keyCode == KeyEvent.KEYCODE_BACK &&
+                    ev.action == KeyEvent.ACTION_DOWN) {
+                    goHome(); true
+                } else false
+            }
+        }
+        layout.addView(TextView(this).apply {
+            text = "このアプリは管理者により制限されています"
+            textSize = 22f; setTextColor(Color.WHITE); gravity = Gravity.CENTER
+        })
+        layout.addView(TextView(this).apply {
+            text = "\\n" + appLabel(pkg) + "\\n\\n貸出管理により起動がブロックされています。"
+            textSize = 16f; setTextColor(Color.LTGRAY); gravity = Gravity.CENTER
+        })
+        layout.addView(Button(this).apply {
+            text = "ホームに戻る"
+            setOnClickListener { goHome() }
+        })
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            android.graphics.PixelFormat.OPAQUE)
+        try {
+            getSystemService(WindowManager::class.java).addView(layout, params)
+            overlay = layout
+            layout.requestFocus()
+        } catch (e: Exception) {
+            // オーバーレイが出せなければホームへ追い出してブロック画面Activity
+            Log.w("RedmiMDM", "overlay failed, fallback to activity", e)
+            overlayPkg = null
+            performGlobalAction(GLOBAL_ACTION_HOME)
+            try {
+                startActivity(Intent(this, BlockActivity::class.java)
+                    .putExtra("pkg", pkg)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP))
+            } catch (e2: Exception) {
+                Log.w("RedmiMDM", "BlockActivity launch failed", e2)
+            }
+        }
+    }
+
+    private fun goHome() {
+        removeOverlay()
+        performGlobalAction(GLOBAL_ACTION_HOME)
+    }
+
+    private fun removeOverlay() {
+        val v = overlay ?: return
+        overlay = null; overlayPkg = null
+        try { getSystemService(WindowManager::class.java).removeView(v) }
+        catch (e: Exception) { }
+    }
+}
+
+// オーバーレイが使えない場合のフォールバック用ブロック画面。
+// 戻るボタンでも対象アプリには戻らずホームへ行く。
+class BlockActivity : Activity() {
+    override fun onCreate(b: Bundle?) {
+        super.onCreate(b)
+        val pkg = intent?.getStringExtra("pkg") ?: ""
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(64, 64, 64, 64)
+            setBackgroundColor(Color.rgb(24, 24, 28))
+        }
+        layout.addView(TextView(this).apply {
+            text = "このアプリは管理者により制限されています"
+            textSize = 22f; setTextColor(Color.WHITE); gravity = Gravity.CENTER
+        })
+        layout.addView(Button(this).apply {
+            text = "ホームに戻る"
+            setOnClickListener { goHome() }
+        })
+        setContentView(layout)
+        Log.i("RedmiMDM", "BlockActivity shown for $pkg")
+    }
+
+    private fun goHome() {
+        startActivity(Intent(Intent.ACTION_MAIN)
+            .addCategory(Intent.CATEGORY_HOME)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        finish()
+    }
+
+    @Deprecated("deprecated")
+    override fun onBackPressed() { goHome() }
+}
+
+// 管理画面から送られたメッセージを全画面表示する。
+class MessageActivity : Activity() {
+    override fun onCreate(b: Bundle?) {
+        super.onCreate(b)
+        val msg = intent?.getStringExtra("text") ?: ""
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(64, 64, 64, 64)
+        }
+        layout.addView(TextView(this).apply {
+            text = "管理者からのメッセージ"; textSize = 20f; gravity = Gravity.CENTER
+        })
+        layout.addView(TextView(this).apply {
+            text = "\n" + msg; textSize = 18f; gravity = Gravity.CENTER
+        })
+        layout.addView(Button(this).apply {
+            text = "閉じる"; setOnClickListener { finish() }
+        })
+        setContentView(layout)
     }
 }
 
@@ -345,6 +578,41 @@ class MdmService : Service() {
         return if (text.isBlank()) JSONObject() else JSONObject(text)
     }
 
+    private fun ringDevice() {
+        Thread {
+            try {
+                val am = getSystemService(AudioManager::class.java)
+                val prev = am.getStreamVolume(AudioManager.STREAM_ALARM)
+                am.setStreamVolume(AudioManager.STREAM_ALARM,
+                    am.getStreamMaxVolume(AudioManager.STREAM_ALARM), 0)
+                val tg = android.media.ToneGenerator(
+                    AudioManager.STREAM_ALARM, 100)
+                repeat(10) {
+                    tg.startTone(android.media.ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD, 800)
+                    Thread.sleep(1000)
+                }
+                tg.release()
+                am.setStreamVolume(AudioManager.STREAM_ALARM, prev, 0)
+            } catch (e: Exception) { Log.w("RedmiMDM", "ring failed", e) }
+        }.start()
+    }
+
+    private fun showAdminMessage(text: String) {
+        try {
+            val nm = getSystemService(NotificationManager::class.java)
+            nm.createNotificationChannel(NotificationChannel(
+                "msg", "管理者メッセージ", NotificationManager.IMPORTANCE_HIGH))
+            nm.notify(2, Notification.Builder(this, "msg")
+                .setContentTitle("管理者からのメッセージ")
+                .setContentText(text)
+                .setStyle(Notification.BigTextStyle().bigText(text))
+                .setSmallIcon(android.R.drawable.ic_dialog_info).build())
+            startActivity(Intent(this, MessageActivity::class.java)
+                .putExtra("text", text)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        } catch (e: Exception) { Log.w("RedmiMDM", "message failed", e) }
+    }
+
     private fun pollOnce() {
         val res = http("GET", "/api/device/poll", null) ?: return
         val policy = res.optJSONObject("policy") ?: JSONObject()
@@ -353,9 +621,18 @@ class MdmService : Service() {
         val commands = res.optJSONArray("commands") ?: JSONArray()
         var locateNow = false
         for (idx in 0 until commands.length()) {
-            when (commands.optString(idx)) {
+            val obj = commands.optJSONObject(idx)
+            val cmd = obj?.optString("command") ?: commands.optString(idx)
+            val text = obj?.optString("text") ?: ""
+            when (cmd) {
                 "lock" -> try { dpm(this).lockNow() } catch (e: Exception) { }
                 "locate" -> locateNow = true
+                "reboot" -> try { dpm(this).reboot(adminComponent(this)) }
+                    catch (e: Exception) { Log.w("RedmiMDM", "reboot failed", e) }
+                "wipe" -> try { dpm(this).wipeData(0) }
+                    catch (e: Exception) { Log.w("RedmiMDM", "wipe failed", e) }
+                "ring" -> ringDevice()
+                "message" -> showAdminMessage(text)
             }
         }
         val now = System.currentTimeMillis()
@@ -370,6 +647,7 @@ class MdmService : Service() {
     private fun applyPolicy(policy: JSONObject) {
         val d = dpm(this); val admin = adminComponent(this)
         if (!d.isDeviceOwnerApp(packageName)) return
+        applyExtraPolicy(policy, d, admin)
         // インストール制限
         try {
             if (policy.optBoolean("install_restricted", false)) {
@@ -378,19 +656,86 @@ class MdmService : Service() {
                 d.clearUserRestriction(admin, UserManager.DISALLOW_INSTALL_APPS)
             }
         } catch (e: Exception) { }
-        // アプリ起動ブロック（suspend）
+        // アプリ起動ブロック。同じリストで、AccessibilityServiceが動いて
+        // いればブロック画面（オーバーレイ）で弾き、動いていなければ
+        // 従来のsuspendで起動自体を止める（フォールバック）。
         try {
+            ensureAccessibilityEnabled(this)
             val blocked = mutableSetOf<String>()
             val arr = policy.optJSONArray("blocked_packages") ?: JSONArray()
             for (i in 0 until arr.length()) blocked.add(arr.optString(i))
             blocked.remove(packageName)
+            blocked.removeAll { isExemptPackage(this, it) }
             val prev = Prefs.get(this).getStringSet("blocked", emptySet()) ?: emptySet()
-            val toBlock = blocked.filter { isInstalled(it) }.toTypedArray()
-            val toUnblock = prev.filter { it !in blocked && isInstalled(it) }.toTypedArray()
-            if (toBlock.isNotEmpty()) d.setPackagesSuspended(admin, toBlock, true)
-            if (toUnblock.isNotEmpty()) d.setPackagesSuspended(admin, toUnblock, false)
+            if (BlockAccessibilityService.running) {
+                // ブロック画面で弾くのでsuspendは外す（前面検知のため）
+                val toUnblock = (prev + blocked)
+                    .filter { isInstalled(it) }.toTypedArray()
+                if (toUnblock.isNotEmpty())
+                    d.setPackagesSuspended(admin, toUnblock, false)
+            } else {
+                val toBlock = blocked.filter { isInstalled(it) }.toTypedArray()
+                val toUnblock = prev.filter { it !in blocked && isInstalled(it) }
+                    .toTypedArray()
+                if (toBlock.isNotEmpty()) d.setPackagesSuspended(admin, toBlock, true)
+                if (toUnblock.isNotEmpty())
+                    d.setPackagesSuspended(admin, toUnblock, false)
+            }
             Prefs.get(this).edit().putStringSet("blocked", blocked).apply()
+        } catch (e: Exception) {
+            Log.w("RedmiMDM", "applyPolicy block failed", e)
+        }
+    }
+
+    // 管理画面の各種トグル。全部try/catchで、失敗しても他に影響させない。
+    private fun applyExtraPolicy(policy: JSONObject, d: DevicePolicyManager,
+                                 admin: ComponentName) {
+        fun bool(key: String) = policy.optBoolean(key, false)
+        try { d.setCameraDisabled(admin, bool("camera_disabled")) } catch (e: Exception) { }
+        try { d.setScreenCaptureDisabled(admin, bool("screen_capture_disabled")) } catch (e: Exception) { }
+        try { d.setStatusBarDisabled(admin, bool("status_bar_disabled")) } catch (e: Exception) { }
+        try { d.setKeyguardDisabled(admin, bool("keyguard_disabled")) } catch (e: Exception) { }
+        try {
+            if (Build.VERSION.SDK_INT >= 28)
+                d.setLocationEnabled(admin, !bool("location_disabled"))
         } catch (e: Exception) { }
+        // ユーザー制限系
+        val restrictions = mapOf(
+            "disallow_factory_reset" to UserManager.DISALLOW_FACTORY_RESET,
+            "disallow_safe_boot" to UserManager.DISALLOW_SAFE_BOOT,
+            "disallow_debugging" to UserManager.DISALLOW_DEBUGGING_FEATURES,
+            "disallow_unknown_sources" to UserManager.DISALLOW_INSTALL_UNKNOWN_SOURCES,
+            "disallow_vpn_config" to UserManager.DISALLOW_CONFIG_VPN,
+            "disallow_modify_accounts" to UserManager.DISALLOW_MODIFY_ACCOUNTS,
+            "disallow_add_user" to UserManager.DISALLOW_ADD_USER,
+            "disallow_bluetooth" to UserManager.DISALLOW_BLUETOOTH,
+            "disallow_usb_file_transfer" to UserManager.DISALLOW_USB_FILE_TRANSFER,
+            "disallow_uninstall_apps" to UserManager.DISALLOW_UNINSTALL_APPS)
+        for ((key, restriction) in restrictions) {
+            try {
+                if (bool(key)) d.addUserRestriction(admin, restriction)
+                else d.clearUserRestriction(admin, restriction)
+            } catch (e: Exception) { }
+        }
+        // 自動ロックまでの時間（秒、0で無効）
+        try {
+            val sec = policy.optLong("max_time_to_lock_sec", 0)
+            d.setMaximumTimeToLock(admin, if (sec > 0) sec * 1000 else 0)
+        } catch (e: Exception) { }
+        // 常時接続VPN（空文字で解除）。間違ったパッケージ名だと通信が止まるため
+        // インストール済みの場合のみ設定する。
+        try {
+            val vpnPkg = policy.optString("always_on_vpn_package", "").trim()
+            val current = d.getAlwaysOnVpnPackage(admin)
+            if (vpnPkg.isEmpty()) {
+                if (current != null) d.setAlwaysOnVpnPackage(admin, null, false)
+            } else if (isInstalled(vpnPkg)) {
+                d.setAlwaysOnVpnPackage(admin, vpnPkg,
+                    bool("always_on_vpn_lockdown"))
+            }
+        } catch (e: Exception) { Log.w("RedmiMDM", "always-on vpn failed", e) }
+        // 自アプリのアンインストール禁止（常時）
+        try { d.setUninstallBlocked(admin, packageName, true) } catch (e: Exception) { }
     }
 
     private fun isInstalled(pkg: String): Boolean = try {
@@ -442,6 +787,25 @@ class MdmService : Service() {
         val body = JSONObject()
         body.put("device_owner", dpm(this).isDeviceOwnerApp(packageName))
         body.put("model", Build.MODEL)
+        body.put("android_version", Build.VERSION.RELEASE)
+        body.put("security_patch", Build.VERSION.SECURITY_PATCH ?: "")
+        body.put("app_version_code", currentVersionCode())
+        body.put("accessibility_running", BlockAccessibilityService.running)
+        body.put("blocked_packages", JSONArray(
+            (Prefs.get(this).getStringSet("blocked", emptySet()) ?: emptySet())
+                .toList()))
+        try {
+            val stat = android.os.StatFs(android.os.Environment
+                .getDataDirectory().absolutePath)
+            body.put("storage_free_gb",
+                stat.availableBytes / 1024 / 1024 / 1024)
+            body.put("storage_total_gb",
+                stat.totalBytes / 1024 / 1024 / 1024)
+        } catch (e: Exception) { }
+        try {
+            val bm2 = getSystemService(BatteryManager::class.java)
+            body.put("charging", bm2.isCharging)
+        } catch (e: Exception) { }
         val bm = getSystemService(BatteryManager::class.java)
         body.put("battery", bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY))
         if (loc != null) {
