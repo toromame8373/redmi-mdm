@@ -30,6 +30,7 @@ POLICY_DEFAULTS = {
     "max_time_to_lock_sec": 0,
     "always_on_vpn_package": "",
     "always_on_vpn_lockdown": False,
+    "settings_totp_protected": False,
 }
 BOOL_KEYS = [k for k, v in POLICY_DEFAULTS.items() if isinstance(v, bool)]
 COMMANDS = ("lock", "locate", "reboot", "wipe", "ring", "message", "totp_reset", "update_check")
@@ -335,7 +336,8 @@ const POLICY_LABELS=[
 ["disallow_bluetooth","Bluetooth無効化"],
 ["disallow_usb_file_transfer","USBファイル転送禁止"],
 ["disallow_uninstall_apps","アプリのアンインストール禁止"],
-["always_on_vpn_lockdown","VPNが切れたら通信を遮断（ロックダウン）"]];
+["always_on_vpn_lockdown","VPNが切れたら通信を遮断（ロックダウン）"],
+["settings_totp_protected","Android設定アプリをTOTPで保護（開くときに6桁コード、10分一時解除。TOTP未登録時は効きません）"]];
 const BOOLS=POLICY_LABELS.map(p=>p[0]);
 $('policies').innerHTML=POLICY_LABELS.map(([k,label])=>
   '<label class="switch-row"><span class="txt">'+label+'</span>'+
@@ -490,6 +492,8 @@ async function refresh(){
       '<span class="pill ng">停止中（suspendで代替）</span>'],
     ['設定画面TOTP',rep.totp_enabled?'<span class="pill ok">有効</span>':
       '<span class="pill ng">未登録</span>'],
+    ['Android設定のTOTP保護',rep.settings_totp_protected?
+      '<span class="pill ok">保護中</span>':'<span class="pill">OFF</span>'],
     ['ストレージ',rep.storage_free_gb!=null?('空き '+rep.storage_free_gb+'GB / '+rep.storage_total_gb+'GB'):'-'],
     ['ブロック中',(rep.blocked_packages||[]).join(', ')||'なし'],
     ['アップデート確認',rep.update_check_result?
@@ -615,10 +619,12 @@ async function askSavePolicy(){
   const on=BOOLS.filter(k=>$(k).checked)
     .map(k=>(POLICY_LABELS.find(p=>p[0]===k)||[])[1]);
   const vpn=$('always_on_vpn_package').value.trim();
+  const settingsProt=$('settings_totp_protected').checked;
   if(await showConfirm({icon:'⚙️',title:'ポリシーとアプリ制限を保存',
-    level:vpn?'warnlvl':'',
+    level:(vpn||settingsProt)?'warnlvl':'',
     desc:'次の内容を端末へ反映します（次回ポーリング時）。'+
-      (vpn?'\n⚠️ 常時接続VPNを指定しています。パッケージ名が違うと管理サーバーへ届かなくなる恐れがあります。':''),
+      (vpn?'\n⚠️ 常時接続VPNを指定しています。パッケージ名が違うと管理サーバーへ届かなくなる恐れがあります。':'')+
+      (settingsProt?'\n⚠️ Android設定アプリがTOTP保護されます。開くには認証アプリの6桁コードが必要で、10分間だけ一時解除できます（TOTP未登録の端末では効きません）。':''),
     target:'ブロック対象: '+blocked.size+'件\n有効な制限: '+(on.length?on.join('、'):'なし')+
       '\n位置送信間隔: '+$('location_interval_sec').value+'秒'+
       (vpn?'\n常時接続VPN: '+vpn:''),
