@@ -10,6 +10,8 @@ STATE_PATH = os.path.join(BASE, "state.json")
 
 POLICY_DEFAULTS = {
     "blocked_packages": [],
+    # 削除禁止アプリ（アンインストール不可）。既定でLINEを入れておく
+    "uninstall_blocked_packages": ["jp.naver.line.android"],
     "install_restricted": False,
     "location_interval_sec": 300,
     "camera_disabled": False,
@@ -370,6 +372,13 @@ details summary{cursor:pointer;font-size:14px;color:var(--muted);padding:6px 0}
   <input id="location_interval_sec" type="number" min="60">
   <label class="flabel">自動ロックまでの時間（秒、0で無効）</label>
   <input id="max_time_to_lock_sec" type="number" min="0">
+  <label class="flabel">削除禁止アプリ（1行1パッケージ名。アンインストールできなくなります）</label>
+  <textarea id="uninstall_blocked_packages" rows="3"
+    placeholder="jp.naver.line.android"></textarea>
+  <p class="small">ここに入れたアプリは端末で削除できなくなります（LINE等、連絡手段を
+  消されないため）。未インストールでも指定でき、導入後に自動で効きます。
+  削除したいときは先にここから外して保存してください。
+  一時完全制限解除中は外れます。</p>
   <label class="flabel">常時接続VPNパッケージ名（空で解除。例 com.tailscale.ipn）</label>
   <input id="always_on_vpn_package" type="text">
   <p class="small">常時接続VPNは、インストール済みのパッケージ名でないと端末側で無視されます。
@@ -630,6 +639,11 @@ async function refresh(){
       '<span class="pill ok">保護中</span>':'<span class="pill">OFF</span>'],
     ['ストレージ',rep.storage_free_gb!=null?('空き '+rep.storage_free_gb+'GB / '+rep.storage_total_gb+'GB'):'-'],
     ['ブロック中',(rep.blocked_packages||[]).join(', ')||'なし'],
+    ['削除禁止アプリ',(rep.uninstall_blocked_packages||[]).length?
+      (rep.uninstall_blocked_packages||[]).join(', ')+
+      '（実際に効いているもの: '+
+      ((rep.uninstall_blocked_effective||[]).join(', ')||'なし（未導入等）')+'）'
+      :'なし'],
     ['アップデート確認',rep.update_check_result?
       esc(rep.update_check_result)+(rep.update_check_at?
         '（'+new Date(rep.update_check_at).toLocaleString()+'）':''):'未実行'],
@@ -665,6 +679,8 @@ async function refresh(){
     $('location_interval_sec').value=s.policy.location_interval_sec;
     $('max_time_to_lock_sec').value=s.policy.max_time_to_lock_sec||0;
     $('always_on_vpn_package').value=s.policy.always_on_vpn_package||'';
+    $('uninstall_blocked_packages').value=
+      (s.policy.uninstall_blocked_packages||[]).join('\n');
     blockedSet=new Set(s.policy.blocked_packages||[]);
     const known=new Set(allApps.map(a=>a.pkg));
     $('blocked_extra').value=[...blockedSet].filter(p=>!known.has(p)).join('\\n');
@@ -872,7 +888,9 @@ async function savePolicy(){
   const body={blocked_packages:[...new Set([...blockedSet,...extra])],
     location_interval_sec:parseInt($('location_interval_sec').value)||300,
     max_time_to_lock_sec:parseInt($('max_time_to_lock_sec').value)||0,
-    always_on_vpn_package:$('always_on_vpn_package').value.trim()};
+    always_on_vpn_package:$('always_on_vpn_package').value.trim(),
+    uninstall_blocked_packages:$('uninstall_blocked_packages').value
+      .split('\n').map(x=>x.trim()).filter(Boolean)};
   for(const k of BOOLS)body[k]=$(k).checked;
   try{
     const r=await fetch('/api/admin/policy',{method:'POST',headers:headers(),body:JSON.stringify(body)});
@@ -1133,6 +1151,11 @@ class Handler(BaseHTTPRequestHandler):
             policy = dict(POLICY_DEFAULTS)
             policy["blocked_packages"] = [
                 str(x) for x in body.get("blocked_packages", [])]
+            if "uninstall_blocked_packages" in body:
+                policy["uninstall_blocked_packages"] = [
+                    str(x).strip() for x in
+                    body.get("uninstall_blocked_packages", [])
+                    if str(x).strip()]
             for k in BOOL_KEYS:
                 policy[k] = bool(body.get(k, False))
             policy["location_interval_sec"] = max(
