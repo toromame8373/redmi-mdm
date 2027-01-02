@@ -3283,7 +3283,14 @@ fun executeCommands(c: Context, commands: JSONArray): Boolean {
             "reboot" -> try { dpm(c).reboot(adminComponent(c)) }
                 catch (e: Exception) { Log.w("RedmiMDM", "reboot failed", e) }
             "wipe" -> try { dpm(c).wipeData(0) }
-                catch (e: Exception) { Log.w("RedmiMDM", "wipe failed", e) }
+                catch (e: Exception) {
+                    Log.w("RedmiMDM", "wipe failed", e)
+                    Prefs.get(c).edit()
+                        .putString("last_error",
+                            "wipe: " + (e.message ?: e.javaClass.simpleName))
+                        .putLong("last_error_at", System.currentTimeMillis())
+                        .apply()
+                }
             "ring" -> ringDevice(c)
             "message" -> showAdminMessage(c, text)
             "totp_reset" -> TotpGate.reset(c)
