@@ -3282,7 +3282,15 @@ fun executeCommands(c: Context, commands: JSONArray): Boolean {
             "locate" -> locateNow = true
             "reboot" -> try { dpm(c).reboot(adminComponent(c)) }
                 catch (e: Exception) { Log.w("RedmiMDM", "reboot failed", e) }
-            "wipe" -> try { dpm(c).wipeData(0) }
+            "wipe" -> try {
+                    // wipeDataはユーザープロファイル用で、完全管理端末では
+                    // "User 0 is a system user and cannot be removed"になる。
+                    // 端末全体の初期化はwipeDevice（API 34以降）。
+                    if (Build.VERSION.SDK_INT >= 34)
+                        dpm(c).wipeDevice(0)
+                    else
+                        dpm(c).wipeData(0)
+                }
                 catch (e: Exception) {
                     Log.w("RedmiMDM", "wipe failed", e)
                     Prefs.get(c).edit()
